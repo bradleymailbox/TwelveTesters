@@ -72,7 +72,7 @@ public class CaptureManager
 
     /// <summary>Deletes screenshots older than <paramref name="days"/> (judged per file, so a recent shot is never
     /// lost because its folder looks old), then removes folders left empty.</summary>
-    public static void CleanupOld(int days = 30)
+    public static void CleanupOld(int days = 7)
     {
         try
         {
@@ -85,6 +85,31 @@ public class CaptureManager
                 try { if (!d.EnumerateFileSystemInfos().Any()) d.Delete(); } catch { }
         }
         catch { }
+    }
+
+    /// <summary>Deletes every saved screenshot older than today (anything from before midnight; the folder of a
+    /// run in progress is left alone), then removes folders left empty. Returns how many files were deleted
+    /// and how many bytes that freed.</summary>
+    public (int files, long bytes) ClearOld()
+    {
+        int files = 0; long bytes = 0;
+        try
+        {
+            if (!Directory.Exists(Root)) return (0, 0);
+            var today = DateTime.Today;
+            var active = Current is { Running: true } run ? run.Folder : null;
+            foreach (var f in new DirectoryInfo(Root).EnumerateFiles("*", SearchOption.AllDirectories).Where(f => f.LastWriteTime < today).ToList())
+            {
+                if (active != null && f.FullName.StartsWith(active + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) continue;
+                try { var len = f.Length; f.Delete(); files++; bytes += len; } catch { }
+            }
+            foreach (var d in new DirectoryInfo(Root).EnumerateDirectories("*", SearchOption.AllDirectories)
+                         .OrderByDescending(d => d.FullName.Length).ToList())
+                try { if (!d.EnumerateFileSystemInfos().Any()) d.Delete(); } catch { }
+        }
+        catch (Exception ex) { Log.Write("Clear screenshots failed: " + ex.Message); }
+        Log.Write($"Cleared old screenshots:{files} files, {bytes / 1024} KB");
+        return (files, bytes);
     }
 
     /// <summary>Starts a testing run. Returns null on success, else why not.</summary>

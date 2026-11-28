@@ -57,7 +57,7 @@ public class TrayContext : ApplicationContext
         adb = new AdbService(settings.AdbPath);
         _ = adb.RefreshPathAsync();
         capture = new CaptureManager(adb, () => settings.CaptureIntervalSeconds);
-        CaptureManager.CleanupOld();
+        CaptureManager.CleanupOld(7);
 
         BuildMenu();
         SetIcon(0, unknown: true);

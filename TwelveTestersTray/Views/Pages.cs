@@ -992,6 +992,15 @@ public sealed class SettingsView : UserControl, IRefreshablePage
         { StartupRegistration.Set(!StartupRegistration.IsEnabled); Refresh(); }));
         appButtons.Children.Add(PageUi.Button($"Close to tray: {(app.Settings.CloseToTray ? "On" : "Off")}", () =>
         { app.Settings.CloseToTray = !app.Settings.CloseToTray; app.Settings.Save(); Refresh(); }));
+        appButtons.Children.Add(PageUi.Button("Clear old screenshots", () =>
+        {
+            if (System.Windows.MessageBox.Show(PageUi.Window,
+                    "Delete all screenshots and captured images from before today, for every app?\nToday's shots are kept. This can't be undone.",
+                    "Clear old screenshots", System.Windows.MessageBoxButton.YesNo, System.Windows.MessageBoxImage.Warning) != System.Windows.MessageBoxResult.Yes) return;
+            var (files, bytes) = app.Capture.ClearOld();
+            app.ShowNotice(files == 0 ? "No old screenshots to clear." : $"Deleted {files} screenshot{(files == 1 ? "" : "s")} ({bytes / 1024.0 / 1024.0:0.0} MB).");
+            Refresh();
+        }));
         appButtons.Children.Add(PageUi.Button("Open data folder", () => Process.Start(new ProcessStartInfo(Settings.Dir) { UseShellExecute = true })));
         PageUi.TintSelected(intervals);
         PageUi.TintSelected(reminders);
