@@ -147,6 +147,7 @@ public partial class MainWindow : Window
             : snap == null ? "Phone: awaiting first check"
             : snap?.Device is { Connected: true } phone ? "Phone: " + phone.Name
             : snap?.Device is { AdbFound: false } ? "ADB not found" : "No phone connected";
+        RefreshStats(snap);
         RefreshButton.IsEnabled = !controller.IsChecking;
         RefreshLabel.Text = controller.IsChecking ? "Checking…" : "Check now";
         if (controller.IsChecking)
@@ -161,6 +162,35 @@ public partial class MainWindow : Window
             }
         }
         else RefreshIcon.RenderTransform = System.Windows.Media.Transform.Identity;
+    }
+
+    /// <summary>Header stats bar: today's to-do progress plus the site counters.</summary>
+    private void RefreshStats(Snapshot? snap)
+    {
+        var (done, total) = controller!.TodoProgress;
+        ProgressBar.Value = total == 0 ? 0 : (double)done / total;
+        ProgressText.Text = total == 0 ? (snap?.SignedIn == true ? "Nothing to do" : "No data yet")
+            : done >= total ? $"All done · {done}/{total}" : $"{done} of {total} done";
+        ProgressBar.SetResourceReference(System.Windows.Controls.Primitives.RangeBase.ForegroundProperty,
+            total > 0 && done >= total ? "SuccessBrush" : "CyanBrush");
+        StatsChips.Children.Clear();
+        if (snap == null) return;
+        void Chip(string label, string value, bool highlight = false, string? brush = null)
+        {
+            var text = new System.Windows.Controls.TextBlock { VerticalAlignment = VerticalAlignment.Center };
+            text.Inlines.Add(new System.Windows.Documents.Run(value + " ") { FontWeight = FontWeights.SemiBold });
+            text.Inlines.Add(new System.Windows.Documents.Run(label));
+            text.SetResourceReference(System.Windows.Controls.TextBlock.ForegroundProperty, brush ?? (highlight ? "WarningBrush" : "TextBrush"));
+            var chip = new Border { Style = (Style)FindResource("Chip"), Margin = new Thickness(8, 0, 0, 0), Child = text };
+            StatsChips.Children.Add(chip);
+        }
+        Chip("credits", snap.Credits?.ToString() ?? "–");
+        Chip("due", snap.DueToday.ToString(), snap.DueToday > 0);
+        var (ciDone, ciTotal, ciWeek) = controller.CheckinStats;
+        Chip("check-ins today", $"{ciDone}/{ciTotal}", ciTotal > 0 && ciDone < ciTotal, ciTotal > 0 && ciDone >= ciTotal ? "SuccessBrush" : null);
+        Chip("this week", ciWeek.ToString());
+        Chip("feedback", snap.FeedbackIn.ToString());
+        Chip("requests", snap.Requests.Count.ToString(), snap.Requests.Count > 0);
     }
 
     private Action? noticeAction;

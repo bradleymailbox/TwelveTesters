@@ -110,10 +110,16 @@ public sealed class SiteBrowser : IDisposable
                 if (packageCache.TryGetValue(x.Url, out var cached)) { x.Package = cached; continue; }
                 if (!Uri.TryCreate(x.Url, UriKind.Absolute, out var u)) continue;
                 if (await LoadAsync(u.AbsolutePath) != "ready") continue;
-                x.Package = await EvalAsync<string?>(PackageJs);
-                // The redesigned session page has no Play link; the check-in start page does.
-                if (string.IsNullOrEmpty(x.Package) && await LoadAsync("/dashboard/check-in/today?start=" + x.Id) == "ready")
+                // The text can be settled before the "Copy link" handlers are attached, so retry for a few seconds.
+                // The Play links are often behind a toggle (see ShowJoinLinksJs). Once it has opened, its label
+                // becomes "Hide … links", so pressing it on each try never closes it again.
+                // (Don't fall back to /dashboard/check-in/today?start=…: it shows whichever app is due, not this one.)
+                for (var attempt = 0; attempt < 8 && string.IsNullOrEmpty(x.Package); attempt++)
+                {
+                    if (attempt > 0) await Task.Delay(700);
                     x.Package = await EvalAsync<string?>(PackageJs);
+                    if (string.IsNullOrEmpty(x.Package) && attempt >= 1) await EvalAsync<bool>(ShowJoinLinksJs);
+                }
                 if (!string.IsNullOrEmpty(x.Package)) packageCache[x.Url] = x.Package!;
                 Log.Write($"Session {x.App}: package {x.Package ?? "(not found)"}");
             }
@@ -373,6 +379,7 @@ public sealed class SiteBrowser : IDisposable
     {
         await InitAsync();
         if (!CheckinHeld) return "Nothing to confirm — run the screenshot check again.";
+        Confirming = true;
         try
         {
             await core.ExecuteScriptAsync(ConfirmCheckinJs);
@@ -403,13 +410,16 @@ public sealed class SiteBrowser : IDisposable
             return "Didn't see \"Done today\" — open the session page to check before trying again.";
         }
         catch (Exception ex) { return ex.Message; }
-        finally { ReleaseCheckin(); }
+        finally { Confirming = false; ReleaseCheckin(); }
     }
+
+    /// <summary>True while a confirm runs (it continues in the background; leaving the page must not cancel it).</summary>
+    public bool Confirming { get; private set; }
 
     /// <summary>Leave without confirming (the unconfirmed upload is simply discarded).</summary>
     public void CancelInstallCheckin()
     {
-        if (!CheckinHeld) return;
+        if (!CheckinHeld || Confirming) return;
         Log.Write("Install check-in: cancelled before confirming");
         ReleaseCheckin();
     }
@@ -720,6 +730,8 @@ public sealed class SiteBrowser : IDisposable
           }))()
         """;
 
+    // The redesigned session page has no Play URL in its markup: each link sits behind a "Copy link" button.
+    // Press those with the clipboard write intercepted (synchronously, so nothing reaches the real clipboard).
     const string PackageJs = """
         (() => {
           const re = /play\.google\.com\/(?:store\/apps\/details\?id=|apps\/testing\/)([A-Za-z0-9_.]+)/;
@@ -730,7 +742,29 @@ public sealed class SiteBrowser : IDisposable
             const h = a.getAttribute('href').match(re);
             if (h) return h[1];
           }
+          const copied = [], c = navigator.clipboard;
+          if (c) {
+            const orig = c.writeText;
+            c.writeText = t => { copied.push(String(t)); return Promise.resolve(); };
+            try {
+              for (const b of main.querySelectorAll('button'))
+                if (/^Copy link$/i.test((b.innerText || '').trim())) b.click();
+            } finally { c.writeText = orig; }
+          }
+          for (const t of copied) { const h = t.match(re); if (h) return h[1]; }
           return null;
+        })()
+        """;
+
+    // Reveals the hidden join/install links: "Need another link?" (step 1, join group), "Show join links"
+    // (step 2, install), "Need to install X again?" (after setup). Each becomes "Hide … links" once open.
+    const string ShowJoinLinksJs = """
+        (() => {
+          const main = document.querySelector('main') || document.body;
+          const b = [...main.querySelectorAll('button')].find(b => /^Show join links$|^Need another link\?$|install .* again\?/i.test((b.innerText || '').trim()));
+          if (!b) return false;
+          b.click();
+          return true;
         })()
         """;
 

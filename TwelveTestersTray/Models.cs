@@ -16,6 +16,10 @@ public class Settings
     public string? AdbPath { get; set; }
     /// <summary>Session URL → Play package name (join links disappear once a session moves on, so cache them).</summary>
     public Dictionary<string, string> PackageBySession { get; set; } = new();
+    /// <summary>Bumped when the package scraper was fixed, so a cache filled by a broken scraper is thrown away once.
+    /// 2: the check-in-page fallback had cached one app's package for every session.</summary>
+    public int PackageCacheVersion { get; set; }
+    public const int CurrentPackageCacheVersion = 2;
 
     /// <summary>Daily "open and test" reminder times (HH:mm). Empty = reminders off.</summary>
     public List<string> ReminderTimes { get; set; } = new() { "10:00", "19:00" };
@@ -26,6 +30,13 @@ public class Settings
     public int CaptureIntervalSeconds { get; set; } = 10;
     /// <summary>Date (yyyy-MM-dd) → session URLs you confirmed you tested that day.</summary>
     public Dictionary<string, List<string>> TestedLog { get; set; } = new();
+    /// <summary>Progress of today's to-do list: every actionable item seen today. Done = seen today and no longer on the list.</summary>
+    public string TodoDayDate { get; set; } = "";
+    public List<string> TodoDaySeen { get; set; } = new();
+    /// <summary>Date (yyyy-MM-dd) → daily check-ins completed that day (kept ~30 days, for the weekly stat).</summary>
+    public Dictionary<string, int> CheckinsDoneByDay { get; set; } = new();
+    /// <summary>Latest site feedback per app (session URL → entry), shown in Today's Feedback column.</summary>
+    public Dictionary<string, FeedbackEntry> FeedbackByApp { get; set; } = new();
     public string Theme { get; set; } = "Dark";
     public bool CloseToTray { get; set; } = true;
     public bool TrayHintShown { get; set; }
@@ -170,6 +181,17 @@ public class FeedbackDraft
 }
 
 /// <summary>What the site said after "Check screenshot" (or why we couldn't get that far).</summary>
+/// <summary>What the site said about the latest check-in for one app.</summary>
+public class FeedbackEntry
+{
+    public string App { get; set; } = "";
+    public DateTime At { get; set; } = DateTime.Now;
+    /// <summary>"ok" (accepted / checked in), "pending" (passed, not yet confirmed) or "problem".</summary>
+    public string Kind { get; set; } = "pending";
+    public string Summary { get; set; } = "";
+    public string Details { get; set; } = "";
+}
+
 public class InstallCheckResult
 {
     public bool Ok { get; set; }
