@@ -182,19 +182,74 @@ public sealed class TodayView : UserControl, IRefreshablePage
     private readonly TrayContext app;
     private readonly TodayViewModel model;
     private readonly StackPanel body = new();
+    private readonly StackPanel feedbackBody = new();
 
     public TodayView(TrayContext app)
     {
         this.app = app;
         model = new TodayViewModel(app);
         DataContext = model;
-        Content = PageUi.Scroll(body, double.PositiveInfinity);
+        var split = new Grid();
+        split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(340) });
+        var left = PageUi.Scroll(body, double.PositiveInfinity);
+        var right = PageUi.Scroll(feedbackBody, double.PositiveInfinity);
+        right.Margin = new Thickness(12, 0, 0, 0);
+        Grid.SetColumn(right, 1);
+        split.Children.Add(left);
+        split.Children.Add(right);
+        Content = split;
         Refresh();
+    }
+
+    /// <summary>Right-hand column: what the site last said about each app's check-in.</summary>
+    private void RefreshFeedback()
+    {
+        feedbackBody.Children.Clear();
+        var snap = app.Snapshot;
+        var list = PageUi.AddSection(feedbackBody, app.Settings, "today.feedback", "Feedback");
+        if (snap is not { SignedIn: true }) { list.Children.Add(PageUi.Line("Appears once you're signed in.")); return; }
+        if (snap.FeedbackIn > 0)
+        {
+            var row = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal };
+            row.Children.Add(PageUi.Line($"{snap.FeedbackIn} tester report{(snap.FeedbackIn == 1 ? "" : "s")} on your app", muted: false, size: 12));
+            row.Children.Add(PageUi.Small("Read", () => TrayContext.OpenUrl(Services.SiteBrowser.Base + "/dashboard/feedback"), "info"));
+            ((FrameworkElement)row.Children[1]).Margin = new Thickness(8, 0, 0, 0);
+            list.Children.Add(PageUi.CompactCard(row));
+        }
+        if (app.CheckinConfirming) list.Children.Add(PageUi.Line("Confirming a check-in in the background…"));
+        var any = false;
+        foreach (var session in snap.ActiveSessions)
+        {
+            var state = SessionCardState.From(session, snap);
+            app.Settings.FeedbackByApp.TryGetValue(session.Url, out var entry);
+            if (entry != null && entry.At.Date != DateTime.Today) entry = null; // only today's answers
+            var card = new StackPanel();
+            var head = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal };
+            head.Children.Add(PageUi.Line(session.App, muted: false, size: 13, weight: FontWeights.SemiBold));
+            var mark = new TextBlock { Text = state.Checkin, Margin = new Thickness(8, 1, 0, 0), FontSize = 12, ToolTip = "Today's check-in" };
+            mark.SetResourceReference(TextBlock.ForegroundProperty, state.Checkin == "✓" ? "SuccessBrush" : "MutedBrush");
+            head.Children.Add(mark);
+            card.Children.Add(head);
+            if (entry != null)
+            {
+                var line = PageUi.Line($"{entry.At:HH:mm}  ·  {entry.Summary}", muted: false, size: 12);
+                line.SetResourceReference(TextBlock.ForegroundProperty, entry.Kind == "ok" ? "SuccessBrush" : entry.Kind == "problem" ? "WarningBrush" : "TextBrush");
+                card.Children.Add(line);
+                if (!string.IsNullOrWhiteSpace(entry.Details))
+                    card.Children.Add(new TextBlock { Text = entry.Details, FontSize = 11, TextWrapping = TextWrapping.Wrap, MaxHeight = 48, TextTrimming = TextTrimming.CharacterEllipsis, ToolTip = entry.Details, Opacity = 0.7 });
+            }
+            else card.Children.Add(PageUi.Line("No feedback yet today."));
+            list.Children.Add(PageUi.CompactCard(card));
+            any = true;
+        }
+        if (!any) list.Children.Add(PageUi.Line("No active apps."));
     }
 
     public void Refresh()
     {
         model.Refresh();
+        RefreshFeedback();
         body.Children.Clear();
         if (app.Error != null)
         {
@@ -274,10 +329,22 @@ public sealed class TodayView : UserControl, IRefreshablePage
             todoList.Children.Add(restore);
         }
 
-        var swapList = PageUi.AddSection(body, app.Settings, "today.swaps", "Swaps", snap.ActiveSessions.Count());
-        foreach (var session in snap.ActiveSessions)
+        // Swaps whose app is confirmed missing on the phone get their own section, like To do and Swaps.
+        var sessions = snap.ActiveSessions.Select(s => (session: s, state: SessionCardState.From(s, snap))).ToList();
+        var needInstall = sessions.Where(x => x.state.Installed == "✗").ToList();
+        var installedSessions = sessions.Except(needInstall).ToList();
+        if (needInstall.Count > 0)
         {
-            var state = SessionCardState.From(session, snap);
+            var installList = PageUi.AddSection(body, app.Settings, "today.install", "Needs install", needInstall.Count);
+            foreach (var (session, state) in needInstall) installList.Children.Add(SwapCard(session, state));
+        }
+        var swapList = PageUi.AddSection(body, app.Settings, "today.swaps", "Swaps", installedSessions.Count);
+        foreach (var (session, state) in installedSessions) swapList.Children.Add(SwapCard(session, state));
+    }
+
+    private Border SwapCard(SessionInfo session, SessionCardState state)
+    {
+        {
             var row = new Grid();
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -346,7 +413,7 @@ public sealed class TodayView : UserControl, IRefreshablePage
 
             var card = PageUi.CompactCard(row);
             card.SetResourceReference(Border.BorderBrushProperty, state.BrushKey);
-            swapList.Children.Add(card);
+            return card;
         }
     }
 
@@ -385,7 +452,8 @@ public sealed class TodayView : UserControl, IRefreshablePage
     {
         var error = await app.Adb.OpenPlayPageAsync(session.Package!);
         if (error != null) app.ShowNotice(error);
-        else app.ShowNotice($"Opened {session.App} in Play Store on your phone.");
+        else app.ShowNotice($"Opened {session.App} in Play Store on your phone. No Install button there? Join the tester Google Group " +
+                            "and opt in first (\"Show join links\" on the session page), then try again.");
     }
 }
 
@@ -617,7 +685,7 @@ public sealed class CheckinView : UserControl, IRefreshablePage
     private readonly StackPanel body = new();
     private readonly Image preview = new() { Height = 280, Stretch = Stretch.Uniform };
     private readonly TextBlock status = PageUi.Text("");
-    private readonly TextBlock details = PageUi.Text("");
+    private readonly TextBlock details = new() { TextWrapping = TextWrapping.Wrap, FontSize = 12, Margin = new Thickness(0, 0, 0, 6), Opacity = 0.8 };
     private readonly CheckBox joined = new() { Content = "I joined the test", Margin = new Thickness(0, 4, 0, 10) };
     private readonly Button captureButton;
     private readonly Button uploadButton;
@@ -629,6 +697,7 @@ public sealed class CheckinView : UserControl, IRefreshablePage
     private string? file;
     private DateTime capturedAt;
     private bool busy;
+    private (SessionInfo Session, bool AutoCapture)? queued;
     private bool canConfirm;
     private Snapshot? loadedSnapshot;
 
@@ -664,7 +733,7 @@ public sealed class CheckinView : UserControl, IRefreshablePage
         var steps = new WrapPanel();
         body.Children.Add(steps);
         uploadButton = PageUi.Button("Check screenshot", () => _ = UploadAsync(), "info");
-        confirmButton = PageUi.Button("Confirm check-in", () => _ = ConfirmAsync(), "success");
+        confirmButton = PageUi.Button("Confirm check-in", ConfirmAsync, "success");
         steps.Children.Add(uploadButton);
         steps.Children.Add(confirmButton);
         steps.Children.Add(PageUi.Button("Try another screenshot", Reset));
@@ -682,6 +751,14 @@ public sealed class CheckinView : UserControl, IRefreshablePage
     /// <param name="autoCapture">Open the app on the phone and take the screenshot immediately (no second button press).</param>
     public void Select(SessionInfo session, bool autoCapture = false)
     {
+        if (busy && model.Session?.Url != session.Url)
+        {
+            // The phone and the site's browser handle one check-in at a time: line this one up.
+            queued = (session, autoCapture);
+            app.ShowNotice($"{model.Session?.App} is still checking in. {session.App} will start right after.");
+            return;
+        }
+        queued = null;
         Refresh();
         sessions.SelectedItem = session;
         if (autoCapture && !busy && session.Package != null)
@@ -690,7 +767,8 @@ public sealed class CheckinView : UserControl, IRefreshablePage
     }
     public bool TryLeave()
     {
-        if (busy) { status.Text = "Wait for the current check-in step to finish."; return false; }
+        if (app.CheckinConfirming) { canConfirm = false; return true; } // confirming carries on in the background
+        if (busy) { status.Text = "Still working in the background — the result will show up as a message."; return true; }
         app.CancelCheckin();
         canConfirm = false;
         return true;
@@ -714,6 +792,23 @@ public sealed class CheckinView : UserControl, IRefreshablePage
         captureScreenButton.IsEnabled = !busy && model.Session != null;
         uploadButton.IsEnabled = !busy && file != null;
         confirmButton.IsEnabled = !busy && canConfirm;
+    }
+
+    /// <summary>A step that finished while you were on another page reports itself as a banner.</summary>
+    private void AfterStep(SessionInfo session)
+    {
+        NotifyIfAway(session);
+        if (queued is not { } next) return;
+        queued = null;
+        if (canConfirm) app.ShowNotice($"{session.App} is waiting for your confirmation — confirm it, then check in {next.Session.App}.");
+        else Select(next.Session, next.AutoCapture);
+    }
+
+    private void NotifyIfAway(SessionInfo session)
+    {
+        if (IsVisible || string.IsNullOrWhiteSpace(status.Text)) return;
+        if (canConfirm) app.ShowNotice($"{session.App}: {status.Text}", false, "Confirm check-in", ConfirmAsync);
+        else app.ShowNotice($"{session.App}: {status.Text}");
     }
 
     private void Reset()
@@ -767,7 +862,7 @@ public sealed class CheckinView : UserControl, IRefreshablePage
             }
         }
         catch (Exception ex) { status.Text = ex.Message; }
-        finally { busy = false; Refresh(); }
+        finally { busy = false; Refresh(); AfterStep(session); }
     }
 
     private async Task CaptureAsync()
@@ -798,7 +893,7 @@ public sealed class CheckinView : UserControl, IRefreshablePage
             }
         }
         catch (Exception ex) { status.Text = ex.Message; }
-        finally { busy = false; Refresh(); }
+        finally { busy = false; Refresh(); AfterStep(session); }
     }
 
     private string SaveShot(SessionInfo session, byte[] png, string prefix)
@@ -815,9 +910,10 @@ public sealed class CheckinView : UserControl, IRefreshablePage
     {
         if (model.Session == null || file == null || busy) return;
         busy = true; status.Text = "Checking screenshot on the site…"; Refresh();
-        try { ShowResult(await app.BeginInstallCheckinAsync(model.Session, file, capturedAt, joined.IsChecked == true)); }
+        var session = model.Session;
+        try { ShowResult(await app.BeginInstallCheckinAsync(session, file, capturedAt, joined.IsChecked == true)); }
         catch (Exception ex) { status.Text = ex.Message; }
-        finally { busy = false; Refresh(); }
+        finally { busy = false; Refresh(); AfterStep(session); }
     }
 
     private void ShowResult(InstallCheckResult result)
@@ -827,23 +923,48 @@ public sealed class CheckinView : UserControl, IRefreshablePage
             : result.Stage == "join" ? "Join the Google Group and opt in, then select 'I joined the test' and check again."
             : result.CanConfirm ? (result.Confidence.Length == 0 ? "Check passed. Confirm when ready." : result.Confidence)
             : result.Message;
-        details.Text = result.Details;
+        details.Text = Compact(result.Details);
+        details.ToolTip = result.Details;
+        if (model.Session != null && result.Stage != "done")
+            app.RecordFeedback(model.Session, result.CanConfirm ? "pending" : "problem", status.Text, Compact(result.Details));
         if (result.Stage == "done" && model.Session != null) app.RecordCheckin(model.Session);
         Refresh();
     }
 
-    private async Task ConfirmAsync()
+    /// <summary>One tidy line instead of the site's check lines stacked up (full text stays in the tooltip).</summary>
+    private static string Compact(string text) =>
+        string.Join("  ·  ", text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+
+    /// <summary>Starts the confirm and returns at once: the site's answer arrives as a banner and in Today's
+    /// Feedback column, so you can go on with today's work meanwhile.</summary>
+    private void ConfirmAsync()
     {
-        if (!canConfirm || model.Session == null || busy) return;
-        busy = true; status.Text = "Confirming…"; Refresh();
-        try
+        var session = model.Session;
+        if (!canConfirm || session == null || busy) return;
+        canConfirm = false;
+        status.Text = "Confirming in the background — carry on, you'll get a message when the site answers.";
+        Refresh();
+        _ = ConfirmInBackgroundAsync(session);
+    }
+
+    private async Task ConfirmInBackgroundAsync(SessionInfo session)
+    {
+        string? error;
+        try { error = await app.ConfirmCheckinAsync(); }
+        catch (Exception ex) { error = ex.Message; }
+        if (error == null)
         {
-            var error = await app.ConfirmCheckinAsync();
-            if (error == null) { status.Text = "Check-in saved ✓"; canConfirm = false; app.RecordCheckin(model.Session); }
-            else status.Text = error;
+            app.RecordFeedback(session, "ok", "Check-in confirmed ✓", "The site shows today's check-in as done.");
+            app.RecordCheckin(session);
+            app.ShowNotice($"Check-in for {session.App} confirmed ✓");
         }
-        catch (Exception ex) { status.Text = ex.Message; }
-        finally { busy = false; Refresh(); }
+        else
+        {
+            app.RecordFeedback(session, "problem", "Confirm failed", error);
+            app.ShowNotice($"Check-in for {session.App} wasn't confirmed: {error}");
+        }
+        if (model.Session?.Url == session.Url) status.Text = error == null ? "Check-in saved ✓" : error;
+        Refresh();
     }
 }
 
@@ -992,6 +1113,15 @@ public sealed class SettingsView : UserControl, IRefreshablePage
         { StartupRegistration.Set(!StartupRegistration.IsEnabled); Refresh(); }));
         appButtons.Children.Add(PageUi.Button($"Close to tray: {(app.Settings.CloseToTray ? "On" : "Off")}", () =>
         { app.Settings.CloseToTray = !app.Settings.CloseToTray; app.Settings.Save(); Refresh(); }));
+        appButtons.Children.Add(PageUi.Button("Clear old screenshots", () =>
+        {
+            if (System.Windows.MessageBox.Show(PageUi.Window,
+                    "Delete all screenshots and captured images from before today, for every app?\nToday's shots are kept. This can't be undone.",
+                    "Clear old screenshots", System.Windows.MessageBoxButton.YesNo, System.Windows.MessageBoxImage.Warning) != System.Windows.MessageBoxResult.Yes) return;
+            var (files, bytes) = app.Capture.ClearOld();
+            app.ShowNotice(files == 0 ? "No old screenshots to clear." : $"Deleted {files} screenshot{(files == 1 ? "" : "s")} ({bytes / 1024.0 / 1024.0:0.0} MB).");
+            Refresh();
+        }));
         appButtons.Children.Add(PageUi.Button("Open data folder", () => Process.Start(new ProcessStartInfo(Settings.Dir) { UseShellExecute = true })));
         PageUi.TintSelected(intervals);
         PageUi.TintSelected(reminders);

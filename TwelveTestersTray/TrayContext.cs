@@ -57,7 +57,7 @@ public class TrayContext : ApplicationContext
         adb = new AdbService(settings.AdbPath);
         _ = adb.RefreshPathAsync();
         capture = new CaptureManager(adb, () => settings.CaptureIntervalSeconds);
-        CaptureManager.CleanupOld();
+        CaptureManager.CleanupOld(7);
 
         BuildMenu();
         SetIcon(0, unknown: true);
@@ -193,6 +193,13 @@ public class TrayContext : ApplicationContext
         browser.BeginDailyCheckinAsync(session, captureShot);
     public Task<string?> ConfirmCheckinAsync() => browser.ConfirmInstallCheckinAsync();
     public void CancelCheckin() => browser.CancelInstallCheckin();
+    public bool CheckinConfirming => browser.Confirming;
+    public void RecordFeedback(SessionInfo session, string kind, string summary, string details)
+    {
+        settings.FeedbackByApp[session.Url] = new FeedbackEntry { App = session.App, At = DateTime.Now, Kind = kind, Summary = summary, Details = details };
+        settings.Save();
+        Refresh();
+    }
     public void RecordCheckin(SessionInfo session)
     {
         settings.Confirm(session.Url);
@@ -213,6 +220,12 @@ public class TrayContext : ApplicationContext
         {
             await browser.InitAsync();
             BrowserRuntimeMissing = false;
+            if (settings.PackageCacheVersion < Settings.CurrentPackageCacheVersion)
+            {
+                Log.Write($"Package cache: clearing {settings.PackageBySession.Count} entries (version {settings.PackageCacheVersion} → {Settings.CurrentPackageCacheVersion})");
+                settings.PackageBySession.Clear();
+                settings.PackageCacheVersion = Settings.CurrentPackageCacheVersion;
+            }
             var snap = await browser.ScrapeAsync(() => loginFailed ? null : CredentialStore.Load(),
                                                  settings.PackageBySession);
             snap.HasSavedLogin = CredentialStore.Exists;
@@ -246,6 +259,7 @@ public class TrayContext : ApplicationContext
             var newTodos = BuildTodos(snap, fullCheck: true);
             Notify(newTodos);
             todos = newTodos;
+            TrackProgress();
         }
         catch (Exception ex)
         {
@@ -381,7 +395,50 @@ public class TrayContext : ApplicationContext
         last.ConfirmedToday = settings.ConfirmedOn(DateTime.Today);
         todos = BuildTodos(last, fullCheck: false);
         seenKeys.UnionWith(todos.Select(t => t.Key)); // confirmations shouldn't trigger "new" popups
+        TrackProgress();
         Refresh();
+    }
+
+    /// <summary>Today's to-do progress: items done vs. all actionable items seen today.</summary>
+    public (int Done, int Total) TodoProgress
+    {
+        get
+        {
+            if (settings.TodoDayDate != DateTime.Today.ToString("yyyy-MM-dd")) return (0, 0);
+            var open = todos.Where(t => t.Priority != Priority.Low).Select(t => t.Key).ToHashSet();
+            int total = settings.TodoDaySeen.Count;
+            return (settings.TodoDaySeen.Count(k => !open.Contains(k)), total);
+        }
+    }
+
+    /// <summary>Records the actionable items on the list for today. Skipped while signed out, when the list only
+    /// holds the login prompt and nothing is really "done".</summary>
+    void TrackProgress()
+    {
+        if (last is not { SignedIn: true }) return;
+        var today = DateTime.Today.ToString("yyyy-MM-dd");
+        var dirty = false;
+        if (settings.TodoDayDate != today) { settings.TodoDayDate = today; settings.TodoDaySeen = new(); dirty = true; }
+        foreach (var t in todos)
+            if (t.Priority != Priority.Low && !settings.TodoDaySeen.Contains(t.Key)) { settings.TodoDaySeen.Add(t.Key); dirty = true; }
+        int done = last.SiteCheckinDone.Count;
+        if (done > settings.CheckinsDoneByDay.GetValueOrDefault(today)) { settings.CheckinsDoneByDay[today] = done; dirty = true; }
+        var cutoff = DateTime.Today.AddDays(-30).ToString("yyyy-MM-dd");
+        foreach (var old in settings.CheckinsDoneByDay.Keys.Where(k => string.CompareOrdinal(k, cutoff) < 0).ToList())
+        { settings.CheckinsDoneByDay.Remove(old); dirty = true; }
+        if (dirty) settings.Save();
+    }
+
+    /// <summary>Daily check-ins completed today and over the last 7 days (today included).</summary>
+    public (int Today, int Total, int Week) CheckinStats
+    {
+        get
+        {
+            int done = last?.SiteCheckinDone.Count ?? 0, due = last?.SiteCheckinDue.Count ?? 0;
+            var from = DateTime.Today.AddDays(-6).ToString("yyyy-MM-dd");
+            int week = settings.CheckinsDoneByDay.Where(kv => string.CompareOrdinal(kv.Key, from) >= 0).Sum(kv => kv.Value);
+            return (done, done + due, Math.Max(week, done));
+        }
     }
 
     /// <summary>Builds the to-do list without the items the user dismissed. A dismissal is dropped (so the item can
