@@ -12,7 +12,7 @@
     <Product>Twelve Testers Test Management</Product>
     <AssemblyTitle>Twelve Testers Test Management</AssemblyTitle>
     <Company>bDevStudios</Company>
-    <Version>1.6.2</Version>
+    <Version>1.7.1</Version>
     <ApplicationIcon>app.ico</ApplicationIcon>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
   </PropertyGroup>

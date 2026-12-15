@@ -167,6 +167,34 @@ internal static class PageUi
         return button;
     }
 
+    /// <summary>An app's icon at a fixed size. Shows a coloured letter tile until the picture has loaded
+    /// (and keeps it if the picture can't be loaded, e.g. no WebP codec).</summary>
+    public static Border AppIcon(string? url, string name, double size = 28)
+    {
+        var letter = new TextBlock { Text = string.IsNullOrEmpty(name) ? "?" : name.Trim()[..1].ToUpperInvariant(), FontWeight = FontWeights.Bold,
+            FontSize = size * 0.5, HorizontalAlignment = System.Windows.HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+        letter.SetResourceReference(TextBlock.ForegroundProperty, "CyanBrush");
+        var tile = new Border { Width = size, Height = size, CornerRadius = new CornerRadius(size * 0.22), ClipToBounds = true, Child = letter,
+            ToolTip = name, VerticalAlignment = VerticalAlignment.Center };
+        tile.SetResourceReference(Border.BackgroundProperty, "BgAltBrush");
+        if (Uri.TryCreate(url, UriKind.Absolute, out var uri))
+        {
+            try
+            {
+                var bmp = new System.Windows.Media.Imaging.BitmapImage();
+                bmp.BeginInit();
+                bmp.UriSource = uri;
+                bmp.DecodePixelWidth = (int)(size * 2);
+                bmp.CacheOption = System.Windows.Media.Imaging.BitmapCacheOption.OnLoad;
+                bmp.EndInit();
+                void Show() => tile.Child = new Image { Source = bmp, Stretch = Stretch.UniformToFill };
+                if (bmp.IsDownloading) bmp.DownloadCompleted += (_, _) => Show(); else Show();
+            }
+            catch (Exception ex) when (ex is NotSupportedException or IOException or InvalidOperationException or ArgumentException) { /* keep the letter tile */ }
+        }
+        return tile;
+    }
+
     /// <summary>A small heading for a group of controls.</summary>
     public static TextBlock Heading(string value)
     {
@@ -228,6 +256,9 @@ public sealed class TodayView : UserControl, IRefreshablePage
             if (entry != null && entry.At.Date != DateTime.Today) entry = null; // only today's answers
             var card = new StackPanel();
             var head = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal };
+            var fbIcon = PageUi.AppIcon(session.Icon, session.App, 18);
+            fbIcon.Margin = new Thickness(0, 0, 6, 0);
+            head.Children.Add(fbIcon);
             head.Children.Add(PageUi.Line(session.App, muted: false, size: 13, weight: FontWeights.SemiBold));
             var mark = new TextBlock { Text = state.Checkin, Margin = new Thickness(8, 1, 0, 0), FontSize = 12, ToolTip = "Today's check-in" };
             mark.SetResourceReference(TextBlock.ForegroundProperty, state.Checkin == "✓" ? "SuccessBrush" : "MutedBrush");
@@ -308,21 +339,28 @@ public sealed class TodayView : UserControl, IRefreshablePage
             todoList.Children.Add(PageUi.Card(PageUi.Text("All done for today ✓")));
         foreach (var todo in app.Todos)
         {
+            // One tight line per to-do: bold title, muted detail trimmed to fit (full text in the tooltip).
             var row = new Grid();
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            var text = new StackPanel();
-            text.Children.Add(PageUi.Line(todo.Title, muted: false, size: 14, weight: FontWeights.SemiBold));
-            text.Children.Add(PageUi.Line(todo.Detail));
+            var text = new TextBlock { FontSize = 13, TextTrimming = TextTrimming.CharacterEllipsis, TextWrapping = TextWrapping.NoWrap,
+                VerticalAlignment = VerticalAlignment.Center, ToolTip = todo.Title + "\n" + todo.Detail };
+            text.Inlines.Add(new System.Windows.Documents.Run(todo.Title) { FontWeight = FontWeights.SemiBold });
+            var detailRun = new System.Windows.Documents.Run("  —  " + todo.Detail) { FontSize = 12 };
+            detailRun.SetResourceReference(System.Windows.Documents.TextElement.ForegroundProperty, "MutedBrush");
+            text.Inlines.Add(detailRun);
             row.Children.Add(text);
-            var buttons = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(12, 0, 0, 0) };
+            var buttons = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(10, 0, 0, 0) };
             buttons.Children.Add(PageUi.Small("Open", () => app.OpenItem(todo), "info"));
             var dismiss = PageUi.Small("Dismiss", () => app.DismissTodo(todo));
             dismiss.ToolTip = "Already done? Hide this until it changes.";
             buttons.Children.Add(dismiss);
             Grid.SetColumn(buttons, 1);
             row.Children.Add(buttons);
-            todoList.Children.Add(PageUi.CompactCard(row));
+            var card = PageUi.CompactCard(row);
+            card.Padding = new Thickness(10, 2, 8, 2);
+            card.Margin = new Thickness(0, 0, 0, 3);
+            todoList.Children.Add(card);
         }
         if (app.HiddenTodoCount > 0)
         {
@@ -357,6 +395,10 @@ public sealed class TodayView : UserControl, IRefreshablePage
 
             var info = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             var header = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal };
+            var theirIcon = PageUi.AppIcon(session.Icon, session.App, 24);
+            theirIcon.Margin = new Thickness(0, 0, 8, 0);
+            theirIcon.ToolTip = $"{session.App} — the app you test (by {session.Partner})";
+            header.Children.Add(theirIcon);
             header.Children.Add(PageUi.Line(session.App, muted: false, size: 14, weight: FontWeights.SemiBold));
             var chipText = new TextBlock { Text = state.Stage, FontSize = 11, FontWeight = FontWeights.SemiBold };
             chipText.SetResourceReference(TextBlock.ForegroundProperty, state.BrushKey);
@@ -365,7 +407,20 @@ public sealed class TodayView : UserControl, IRefreshablePage
             chip.Margin = new Thickness(8, 1, 0, 0);
             header.Children.Add(chip);
             info.Children.Add(header);
-            info.Children.Add(PageUi.Line($"{session.Partner}  ·  {session.DaysLeft}  ·  {session.MyStatus}"));
+            // Who tests what: you test their app, they test yours.
+            var swap = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, Margin = new Thickness(0, 2, 0, 1) };
+            swap.Children.Add(PageUi.Line($"you test {session.App}", size: 12));
+            swap.Children.Add(PageUi.Line("  ⇄  ", size: 12));
+            if (!string.IsNullOrEmpty(session.MyApp))
+            {
+                var mine = PageUi.AppIcon(session.MyIcon, session.MyApp, 16);
+                mine.Margin = new Thickness(0, 1, 5, 0);
+                swap.Children.Add(mine);
+                swap.Children.Add(PageUi.Line($"{session.Partner} tests {session.MyApp}", size: 12));
+            }
+            else swap.Children.Add(PageUi.Line($"{session.Partner} tests yours", size: 12));
+            info.Children.Add(swap);
+            info.Children.Add(PageUi.Line($"{session.DaysLeft}  ·  {session.MyStatus}"));
             info.Children.Add(PageUi.Line($"Installed {state.Installed}  ·  Opened today {state.Opened}  ·  Check-in {state.Checkin}"));
             var packageKnown = !string.IsNullOrWhiteSpace(session.Package);
             if (!packageKnown) info.Children.Add(PageUi.Line("Package unknown — run Check now or open the session page to finish setup."));

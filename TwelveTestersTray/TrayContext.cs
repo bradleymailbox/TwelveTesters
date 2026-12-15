@@ -371,8 +371,9 @@ public class TrayContext : ApplicationContext
                 settings.PackageCacheVersion = Settings.CurrentPackageCacheVersion;
             }
             var snap = await browser.ScrapeAsync(() => loginFailed ? null : CredentialStore.Load(),
-                                                 settings.PackageBySession);
+                                                 settings.PackageBySession, settings.SessionMetaCache);
             snap.HasSavedLogin = CredentialStore.Exists;
+            settings.Save(); // package and own-app caches were filled during the scrape
             // A check-in done on the site counts as "tested today" here too.
             foreach (var x in snap.Sessions.Where(x => snap.SiteCheckinDone.Contains(x.Id)))
                 if (!settings.ConfirmedOn(DateTime.Today).Contains(x.Url)) settings.Confirm(x.Url);

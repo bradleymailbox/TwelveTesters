@@ -64,7 +64,8 @@ public sealed class SiteBrowser : IDisposable
     /// <param name="getLogin">Returns saved credentials to auto-sign-in with, or null to skip.</param>
     /// <param name="packageCache">Session URL → package; read and filled in here.</param>
     public async Task<Snapshot> ScrapeAsync(Func<(string Email, string Password)?> getLogin,
-                                            Dictionary<string, string> packageCache)
+                                            Dictionary<string, string> packageCache,
+                                            Dictionary<string, SessionMeta> metaCache)
     {
         await InitAsync();
         var snap = new Snapshot { At = DateTime.Now };
@@ -107,9 +108,18 @@ public sealed class SiteBrowser : IDisposable
             // Work out which Play package each session is for (needed for phone checks).
             foreach (var x in snap.Sessions)
             {
-                if (packageCache.TryGetValue(x.Url, out var cached)) { x.Package = cached; continue; }
+                if (packageCache.TryGetValue(x.Url, out var cached)) x.Package = cached;
+                if (metaCache.TryGetValue(x.Url, out var meta)) { x.MyApp = meta.MyApp; x.MyIcon = meta.MyIcon; }
+                if (x.Package != null && metaCache.ContainsKey(x.Url)) continue;
                 if (!Uri.TryCreate(x.Url, UriKind.Absolute, out var u)) continue;
                 if (await LoadAsync(u.AbsolutePath) != "ready") continue;
+                // Your own app in this swap ("YOUR APP" on the session page) — read once, then cached.
+                for (var attempt = 0; attempt < 6 && !metaCache.ContainsKey(x.Url); attempt++)
+                {
+                    if (attempt > 0) await Task.Delay(500);
+                    var found = await EvalAsync<SessionMeta?>(MetaJs);
+                    if (found != null && !string.IsNullOrEmpty(found.MyApp)) { metaCache[x.Url] = found; x.MyApp = found.MyApp; x.MyIcon = found.MyIcon; }
+                }
                 // The text can be settled before the "Copy link" handlers are attached, so retry for a few seconds.
                 // The Play links are often behind a toggle (see ShowJoinLinksJs). Once it has opened, its label
                 // becomes "Hide … links", so pressing it on each try never closes it again.
@@ -690,7 +700,8 @@ public sealed class SiteBrowser : IDisposable
               partner: di >= 0 ? (l[di + 1] || '') : '',
               state: '',
               myStatus: my,
-              partnerStatus: /Get started/i.test(theirs.join(' ')) ? 'Get started' : (theirs[0] || '')
+              partnerStatus: /Get started/i.test(theirs.join(' ')) ? 'Get started' : (theirs[0] || ''),
+              icon: (art.querySelector('img') || {}).src || ''
             });
           }
           return out;
@@ -732,6 +743,17 @@ public sealed class SiteBrowser : IDisposable
 
     // The redesigned session page has no Play URL in its markup: each link sits behind a "Copy link" button.
     // Press those with the clipboard write intercepted (synchronously, so nothing reaches the real clipboard).
+    const string MetaJs = """
+        (() => {
+          const l = (document.querySelector('main') || document.body).innerText.split('\n').map(s => s.trim()).filter(Boolean);
+          const i = l.indexOf('YOUR APP');
+          if (i < 0 || !l[i + 1]) return null;
+          const name = l[i + 1];
+          const img = [...document.querySelectorAll('main img')].find(m => m.alt === name);
+          return { myApp: name, myIcon: img ? img.src : '' };
+        })()
+        """;
+
     const string PackageJs = """
         (() => {
           const re = /play\.google\.com\/(?:store\/apps\/details\?id=|apps\/testing\/)([A-Za-z0-9_.]+)/;
