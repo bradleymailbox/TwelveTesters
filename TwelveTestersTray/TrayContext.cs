@@ -136,7 +136,8 @@ public class TrayContext : ApplicationContext
         menu.Opening += (_, _) => testingItem.Visible = capture.Current?.Running == true;
         menu.Items.Add("Check now", null, (_, _) => _ = CheckNowAsync());
         menu.Items.Add("Test next app", null, async (_, _) => await TestNextAsync());
-        menu.Items.Add("Open Twelve Testers website", null, (_, _) => OpenUrl(SiteBrowser.Base + "/dashboard"));
+        menu.Items.Add("Twelve Testers website", null, (_, _) => OpenUrl(SiteBrowser.Base));
+        menu.Items.Add("Twelve Testers dashboard", null, (_, _) => OpenUrl(SiteBrowser.Base + "/dashboard"));
         menu.Items.Add("Settings", null, (_, _) =>
         {
             if (System.Windows.Application.Current.MainWindow is MainWindow window) window.ShowFromTray("Settings");
