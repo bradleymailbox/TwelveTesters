@@ -194,6 +194,115 @@ public class TrayContext : ApplicationContext
     public Task<string?> ConfirmCheckinAsync() => browser.ConfirmInstallCheckinAsync();
     public void CancelCheckin() => browser.CancelInstallCheckin();
     public bool CheckinConfirming => browser.Confirming;
+
+    // ---- daily check-in capture queue: phone screenshots, one app at a time; each result joins the submit queue
+    readonly Queue<SessionInfo> captureQueue = new();
+    bool capturing;
+    public int QueuedCaptures => captureQueue.Count + (capturing ? 1 : 0);
+
+    /// <summary>Lines an app up for its daily check-in screenshot (opens it on the phone, captures, then queues the submit).</summary>
+    public void EnqueueCapture(SessionInfo session)
+    {
+        if (captureQueue.Any(q => q.Url == session.Url) || (submitting && submitQueue.Count > 0 && submitQueue.Peek().Session.Url == session.Url))
+            return; // already waiting or being submitted right now
+        captureQueue.Enqueue(session);
+        RecordFeedback(session, "pending", "Queued to capture", $"{captureQueue.Count} waiting for the phone");
+        if (!capturing) _ = DrainCaptureQueueAsync();
+    }
+
+    async Task DrainCaptureQueueAsync()
+    {
+        capturing = true;
+        try
+        {
+            while (captureQueue.Count > 0)
+            {
+                var session = captureQueue.Peek();
+                RecordFeedback(session, "pending", "Capturing on the phone…", "");
+                string? problem = null;
+                try
+                {
+                    if (string.IsNullOrEmpty(session.Package)) problem = "The app's package name isn't known yet — run Check now first.";
+                    else
+                    {
+                        var (png, error) = await adb.CaptureAppAsync(session.Package);
+                        if (error != null) problem = error;
+                        else
+                        {
+                            var at = DateTime.Now;
+                            var dir = Path.Combine(CaptureManager.FolderFor(session), "checkin");
+                            Directory.CreateDirectory(dir);
+                            var file = Path.Combine(dir, $"checkin-{at:yyyyMMdd-HHmmss}.png");
+                            await File.WriteAllBytesAsync(file, png!);
+                            captureQueue.Dequeue();
+                            EnqueueDailyCheckin(session, file, at);
+                            continue;
+                        }
+                    }
+                }
+                catch (Exception ex) { problem = ex.Message; Log.Write("Queued capture failed: " + ex); }
+                captureQueue.Dequeue();
+                RecordFeedback(session, "problem", "Capture failed", problem ?? "");
+                ShowNotice($"Couldn't capture {session.App}: {problem}");
+            }
+        }
+        finally { capturing = false; Refresh(); }
+    }
+
+    // ---- daily check-in submit queue: capture on the phone is instant, the site work runs one at a time here
+    readonly Queue<(SessionInfo Session, string File, DateTime At)> submitQueue = new();
+    bool submitting;
+    public int QueuedCheckins => submitQueue.Count + (submitting ? 1 : 0);
+
+    /// <summary>Queues an already-captured screenshot for the site's daily check-in, so the next app can be captured meanwhile.</summary>
+    public void EnqueueDailyCheckin(SessionInfo session, string file, DateTime at)
+    {
+        if (submitQueue.Any(q => q.Session.Url == session.Url)) // newer capture replaces a waiting one
+        {
+            var rest = submitQueue.Where(q => q.Session.Url != session.Url).ToList();
+            submitQueue.Clear();
+            foreach (var q in rest) submitQueue.Enqueue(q);
+        }
+        submitQueue.Enqueue((session, file, at));
+        RecordFeedback(session, "pending", "Queued to submit", "Screenshot captured " + at.ToString("HH:mm:ss"));
+        if (!submitting) _ = DrainSubmitQueueAsync();
+    }
+
+    async Task DrainSubmitQueueAsync()
+    {
+        submitting = true;
+        try
+        {
+            while (submitQueue.Count > 0)
+            {
+                var (session, file, at) = submitQueue.Peek();
+                RecordFeedback(session, "pending", "Submitting to the site…", "");
+                string? problem = null;
+                try
+                {
+                    while (browser.CheckinHeld) await Task.Delay(2000); // don't cancel a check-in you're confirming
+                    var res = await browser.BeginDailyCheckinAsync(session,
+                        () => Task.FromResult<(string?, DateTime, string?)>((file, at, null)));
+                    if (res.Stage != "done" && res.CanConfirm) problem = await browser.ConfirmInstallCheckinAsync();
+                    else if (res.Stage != "done") problem = res.Message;
+                }
+                catch (Exception ex) { problem = ex.Message; Log.Write("Queued check-in failed: " + ex); }
+                submitQueue.Dequeue();
+                if (problem == null)
+                {
+                    RecordFeedback(session, "ok", "Check-in confirmed ✓", "The site shows today's check-in as done.");
+                    RecordCheckin(session);
+                    ShowNotice($"Check-in for {session.App} confirmed ✓" + (submitQueue.Count > 0 ? $" ({submitQueue.Count} more queued)" : ""));
+                }
+                else
+                {
+                    RecordFeedback(session, "problem", "Not accepted", problem);
+                    ShowNotice($"Check-in for {session.App} wasn't accepted: {problem}");
+                }
+            }
+        }
+        finally { submitting = false; Refresh(); }
+    }
     public void RecordFeedback(SessionInfo session, string kind, string summary, string details)
     {
         settings.FeedbackByApp[session.Url] = new FeedbackEntry { App = session.App, At = DateTime.Now, Kind = kind, Summary = summary, Details = details };

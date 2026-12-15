@@ -217,7 +217,9 @@ public sealed class TodayView : UserControl, IRefreshablePage
             ((FrameworkElement)row.Children[1]).Margin = new Thickness(8, 0, 0, 0);
             list.Children.Add(PageUi.CompactCard(row));
         }
-        if (app.CheckinConfirming) list.Children.Add(PageUi.Line("Confirming a check-in in the background…"));
+        if (app.QueuedCaptures > 0) list.Children.Add(PageUi.Line($"{app.QueuedCaptures} app{(app.QueuedCaptures == 1 ? "" : "s")} waiting to be captured on the phone…"));
+        if (app.QueuedCheckins > 0) list.Children.Add(PageUi.Line($"{app.QueuedCheckins} check-in{(app.QueuedCheckins == 1 ? "" : "s")} submitting in the background…"));
+        else if (app.CheckinConfirming) list.Children.Add(PageUi.Line("Confirming a check-in in the background…"));
         var any = false;
         foreach (var session in snap.ActiveSessions)
         {
@@ -389,7 +391,11 @@ public sealed class TodayView : UserControl, IRefreshablePage
             if (app.Capture.IsRunning(session))
                 actions.Children.Add(PageUi.Small("Stop", () => { app.Capture.Stop(); PageUi.Window.Navigate("Testing", session); }, "danger"));
             var dayOne = state.Stage == "Day 1 check-in";
-            var checkIn = PageUi.Small(dayOne ? "Capture & check in" : "Check in", () => PageUi.Window.Navigate("Checkin", session, autoStart: true), dayOne ? "success" : "warn");
+            var checkIn = PageUi.Small(dayOne ? "Capture & check in" : "Check in", () =>
+            {
+                if (dayOne) PageUi.Window.Navigate("Checkin", session, autoStart: true);
+                else { app.EnqueueCapture(session); app.ShowNotice($"{session.App} queued: capture, then submit. Keep going — results show in the Feedback column."); }
+            }, dayOne ? "success" : "warn");
             checkIn.IsEnabled = !missing;
             checkIn.ToolTip = missing ? installFirst : "Opens the app on the phone and takes the screenshot for the check-in.";
             actions.Children.Add(checkIn);
@@ -787,7 +793,7 @@ public sealed class CheckinView : UserControl, IRefreshablePage
         joined.Visibility = daily ? Visibility.Collapsed : Visibility.Visible;
         pickButton.Visibility = daily ? Visibility.Collapsed : Visibility.Visible;
         uploadButton.Visibility = daily ? Visibility.Collapsed : Visibility.Visible;
-        captureButton.Content = daily ? "Start daily check-in and capture" : "Capture on phone";
+        captureButton.Content = daily ? "Capture and queue check-in" : "Capture on phone";
         captureButton.IsEnabled = !busy && model.Session?.Package != null;
         captureScreenButton.IsEnabled = !busy && model.Session != null;
         uploadButton.IsEnabled = !busy && file != null;
@@ -875,15 +881,11 @@ public sealed class CheckinView : UserControl, IRefreshablePage
         {
             if (daily)
             {
-                var result = await app.BeginDailyCheckinAsync(session, async () =>
-                {
-                    var (png, error) = await app.Adb.CaptureAppAsync(session.Package);
-                    if (error != null) return (null, DateTime.Now, error);
-                    var path = SaveShot(session, png!, "checkin");
-                    SetFile(path, capturedAt);
-                    return (path, capturedAt, null);
-                });
-                ShowResult(result);
+                // Capture and submission both run from background queues; this page stays free.
+                app.EnqueueCapture(session);
+                status.Text = $"{session.App} queued for capture ({app.QueuedCaptures} waiting for the phone). Pick another app and queue it too.";
+                details.Text = "";
+                canConfirm = false;
             }
             else
             {
