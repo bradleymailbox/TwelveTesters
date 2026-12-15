@@ -196,16 +196,45 @@ public class TrayContext : ApplicationContext
     public bool CheckinConfirming => browser.Confirming;
 
     // ---- daily check-in capture queue: phone screenshots, one app at a time; each result joins the submit queue
-    readonly Queue<SessionInfo> captureQueue = new();
+    readonly Queue<(SessionInfo Session, bool AutoSubmit)> captureQueue = new();
     bool capturing;
     public int QueuedCaptures => captureQueue.Count + (capturing ? 1 : 0);
 
-    /// <summary>Lines an app up for its daily check-in screenshot (opens it on the phone, captures, then queues the submit).</summary>
-    public void EnqueueCapture(SessionInfo session)
+    /// <summary>Screenshots taken by a batch and waiting for you to submit them (session URL → file and time).</summary>
+    public Dictionary<string, (string File, DateTime At)> Captured { get; } = new();
+    public bool IsQueuedForCapture(SessionInfo s) => captureQueue.Any(q => q.Session.Url == s.Url);
+
+    /// <summary>Drops everything still waiting for the phone (the app being captured right now finishes).</summary>
+    public void StopCapturing()
     {
-        if (captureQueue.Any(q => q.Url == session.Url) || (submitting && submitQueue.Count > 0 && submitQueue.Peek().Session.Url == session.Url))
+        foreach (var (s, _) in captureQueue.Skip(capturing ? 1 : 0))
+            RecordFeedback(s, "problem", "Capture cancelled", "");
+        var current = capturing && captureQueue.Count > 0 ? captureQueue.Peek() : default;
+        captureQueue.Clear();
+        if (capturing && current.Session != null) captureQueue.Enqueue(current);
+        Refresh();
+    }
+
+    /// <summary>Queues everything captured so far for the site check-in.</summary>
+    public int SubmitCaptured()
+    {
+        var items = Captured.Where(kv => !submitQueue.Any(q => q.Session.Url == kv.Key)).ToList();
+        foreach (var kv in items)
+        {
+            var session = last?.Sessions.FirstOrDefault(x => x.Url == kv.Key);
+            Captured.Remove(kv.Key);
+            if (session != null) EnqueueDailyCheckin(session, kv.Value.File, kv.Value.At);
+        }
+        Refresh();
+        return items.Count;
+    }
+
+    /// <summary>Lines an app up for its daily check-in screenshot (opens it on the phone, captures, then queues the submit).</summary>
+    public void EnqueueCapture(SessionInfo session, bool autoSubmit = true)
+    {
+        if (captureQueue.Any(q => q.Session.Url == session.Url) || (submitting && submitQueue.Count > 0 && submitQueue.Peek().Session.Url == session.Url))
             return; // already waiting or being submitted right now
-        captureQueue.Enqueue(session);
+        captureQueue.Enqueue((session, autoSubmit));
         RecordFeedback(session, "pending", "Queued to capture", $"{captureQueue.Count} waiting for the phone");
         if (!capturing) _ = DrainCaptureQueueAsync();
     }
@@ -217,7 +246,7 @@ public class TrayContext : ApplicationContext
         {
             while (captureQueue.Count > 0)
             {
-                var session = captureQueue.Peek();
+                var (session, autoSubmit) = captureQueue.Peek();
                 RecordFeedback(session, "pending", "Capturing on the phone…", "");
                 string? problem = null;
                 try
@@ -234,14 +263,19 @@ public class TrayContext : ApplicationContext
                             Directory.CreateDirectory(dir);
                             var file = Path.Combine(dir, $"checkin-{at:yyyyMMdd-HHmmss}.png");
                             await File.WriteAllBytesAsync(file, png!);
-                            captureQueue.Dequeue();
-                            EnqueueDailyCheckin(session, file, at);
+                            if (captureQueue.Count > 0) captureQueue.Dequeue();
+                            if (autoSubmit) EnqueueDailyCheckin(session, file, at);
+                            else
+                            {
+                                Captured[session.Url] = (file, at);
+                                RecordFeedback(session, "pending", $"Captured {at:HH:mm} — ready to submit", "");
+                            }
                             continue;
                         }
                     }
                 }
                 catch (Exception ex) { problem = ex.Message; Log.Write("Queued capture failed: " + ex); }
-                captureQueue.Dequeue();
+                if (captureQueue.Count > 0) captureQueue.Dequeue();
                 RecordFeedback(session, "problem", "Capture failed", problem ?? "");
                 ShowNotice($"Couldn't capture {session.App}: {problem}");
             }

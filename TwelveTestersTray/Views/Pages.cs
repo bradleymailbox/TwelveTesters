@@ -706,6 +706,8 @@ public sealed class CheckinView : UserControl, IRefreshablePage
     private (SessionInfo Session, bool AutoCapture)? queued;
     private bool canConfirm;
     private Snapshot? loadedSnapshot;
+    private readonly HashSet<string> batchSelected = new();
+    private readonly StackPanel batchPanel = new();
 
     public CheckinView(TrayContext app)
     {
@@ -713,6 +715,7 @@ public sealed class CheckinView : UserControl, IRefreshablePage
         model = new CheckinViewModel(app);
         DataContext = model;
         Content = PageUi.Scroll(body);
+        body.Children.Add(PageUi.Card(batchPanel));
         body.Children.Add(PageUi.Text("Capture a fresh screenshot and confirm the site's check-in."));
         body.Children.Add(sessions);
         body.Children.Add(joined);
@@ -789,6 +792,7 @@ public sealed class CheckinView : UserControl, IRefreshablePage
             sessions.SelectedItem = app.Snapshot?.Sessions.FirstOrDefault(s => s.Url == selected) ?? app.Snapshot?.Sessions.FirstOrDefault();
         }
         model.Refresh();
+        RebuildBatch();
         var daily = model.Session != null && !Snapshot.IsSetupStage(model.Session);
         joined.Visibility = daily ? Visibility.Collapsed : Visibility.Visible;
         pickButton.Visibility = daily ? Visibility.Collapsed : Visibility.Visible;
@@ -798,6 +802,61 @@ public sealed class CheckinView : UserControl, IRefreshablePage
         captureScreenButton.IsEnabled = !busy && model.Session != null;
         uploadButton.IsEnabled = !busy && file != null;
         confirmButton.IsEnabled = !busy && canConfirm;
+    }
+
+    /// <summary>Batch capture: tick apps, let the phone cycle through them, then submit what was captured.</summary>
+    private void RebuildBatch()
+    {
+        batchPanel.Children.Clear();
+        batchPanel.Children.Add(PageUi.Line("Batch capture", muted: false, size: 15, weight: FontWeights.SemiBold));
+        var snap = app.Snapshot;
+        if (snap is not { SignedIn: true }) { batchPanel.Children.Add(PageUi.Line("Appears once you're signed in.")); return; }
+        if (snap.Device is not { Connected: true }) { batchPanel.Children.Add(PageUi.Line("Connect the phone to capture a batch.")); return; }
+        batchPanel.Children.Add(PageUi.Line("Opens each ticked app on the phone and takes its screenshot, one after another. Nothing is submitted until you press Submit."));
+        var eligible = snap.DailySessions
+            .Where(x => !string.IsNullOrEmpty(x.Package) && !snap.SiteCheckinDone.Contains(x.Id) && !snap.Device.IsMissing(x.Package))
+            .ToList();
+        batchSelected.IntersectWith(eligible.Select(x => x.Url));
+        if (eligible.Count == 0) { batchPanel.Children.Add(PageUi.Line("Every app is checked in, or none is ready on the phone.")); return; }
+
+        var buttons = new WrapPanel { Margin = new Thickness(0, 6, 0, 6) };
+        batchPanel.Children.Add(buttons);
+        var captureBtn = PageUi.Button("", () => { }, "info");
+        void Label() => captureBtn.Content = app.QueuedCaptures > 0 ? $"Capturing… ({app.QueuedCaptures} left)" : $"Capture selected ({batchSelected.Count})";
+        Label();
+        captureBtn.IsEnabled = batchSelected.Count > 0 && app.QueuedCaptures == 0;
+        captureBtn.Click += (_, _) =>
+        {
+            foreach (var x in eligible.Where(x => batchSelected.Contains(x.Url))) app.EnqueueCapture(x, autoSubmit: false);
+        };
+        buttons.Children.Add(PageUi.Button("Select all", () => { batchSelected.UnionWith(eligible.Select(x => x.Url)); RebuildBatch(); }));
+        buttons.Children.Add(PageUi.Button("Select none", () => { batchSelected.Clear(); RebuildBatch(); }));
+        buttons.Children.Add(captureBtn);
+        var stop = PageUi.Button("Stop", () => app.StopCapturing(), "danger");
+        stop.IsEnabled = app.QueuedCaptures > 0;
+        buttons.Children.Add(stop);
+        var ready = app.Captured.Count;
+        var submit = PageUi.Button($"Submit captured ({ready})", () =>
+        {
+            var n = app.SubmitCaptured();
+            app.ShowNotice($"{n} check-in{(n == 1 ? "" : "s")} submitting in the background — results show in Today's Feedback column.");
+        }, "success");
+        submit.IsEnabled = ready > 0;
+        buttons.Children.Add(submit);
+
+        var list = new WrapPanel();
+        foreach (var x in eligible)
+        {
+            var url = x.Url;
+            string state = app.Captured.TryGetValue(url, out var cap) ? $"captured {cap.At:HH:mm}"
+                : app.IsQueuedForCapture(x) ? "waiting"
+                : app.Settings.FeedbackByApp.TryGetValue(url, out var fb) && fb.At.Date == DateTime.Today && fb.Kind == "problem" ? "problem" : "";
+            var box = new CheckBox { Content = state.Length == 0 ? x.App : $"{x.App}  ·  {state}", IsChecked = batchSelected.Contains(url), Width = 300, Margin = new Thickness(0, 2, 8, 2) };
+            box.Checked += (_, _) => { batchSelected.Add(url); Label(); captureBtn.IsEnabled = app.QueuedCaptures == 0; };
+            box.Unchecked += (_, _) => { batchSelected.Remove(url); Label(); captureBtn.IsEnabled = batchSelected.Count > 0 && app.QueuedCaptures == 0; };
+            list.Children.Add(box);
+        }
+        batchPanel.Children.Add(list);
     }
 
     /// <summary>A step that finished while you were on another page reports itself as a banner.</summary>
