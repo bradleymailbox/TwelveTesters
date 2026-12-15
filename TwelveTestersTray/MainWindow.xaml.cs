@@ -215,6 +215,9 @@ public partial class MainWindow : Window
     private void ConfirmExit_Click(object sender, RoutedEventArgs e) => controller?.ExitApplication(true);
     private void DismissNotice_Click(object sender, RoutedEventArgs e) => NoticePanel.Visibility = Visibility.Collapsed;
 
+    private void Website_Click(object sender, RoutedEventArgs e) => TrayContext.OpenUrl(SiteBrowser.Base);
+    private void Dashboard_Click(object sender, RoutedEventArgs e) => TrayContext.OpenUrl(SiteBrowser.Base + "/dashboard");
+
     private async void CheckNow_Click(object sender, RoutedEventArgs e)
     {
         if (controller != null) await controller.CheckNowAsync();
