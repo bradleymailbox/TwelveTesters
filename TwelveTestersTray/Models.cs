@@ -37,6 +37,8 @@ public class Settings
     public Dictionary<string, int> CheckinsDoneByDay { get; set; } = new();
     /// <summary>Latest site feedback per app (session URL → entry), shown in Today's Feedback column.</summary>
     public Dictionary<string, FeedbackEntry> FeedbackByApp { get; set; } = new();
+    /// <summary>Session URL → your own app in that swap (so session pages aren't reloaded every check).</summary>
+    public Dictionary<string, SessionMeta> SessionMetaCache { get; set; } = new();
     public string Theme { get; set; } = "Dark";
     public bool CloseToTray { get; set; } = true;
     public bool TrayHintShown { get; set; }
@@ -143,6 +145,11 @@ public class SessionInfo
     public string MyStatus { get; set; } = "";
     public string PartnerStatus { get; set; } = "";
     public string? Package { get; set; }
+    /// <summary>Icon of the app you test (from the session list).</summary>
+    public string Icon { get; set; } = "";
+    /// <summary>Your own app in this swap (the one the partner tests) and its icon, from the session page.</summary>
+    public string MyApp { get; set; } = "";
+    public string MyIcon { get; set; } = "";
 
     public override string ToString() => App;
 
@@ -181,6 +188,13 @@ public class FeedbackDraft
 }
 
 /// <summary>What the site said after "Check screenshot" (or why we couldn't get that far).</summary>
+/// <summary>Your own app in a swap; read once from the session page and cached.</summary>
+public class SessionMeta
+{
+    public string MyApp { get; set; } = "";
+    public string MyIcon { get; set; } = "";
+}
+
 /// <summary>What the site said about the latest check-in for one app.</summary>
 public class FeedbackEntry
 {

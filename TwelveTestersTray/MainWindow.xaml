@@ -32,6 +32,8 @@
                 <Border Style="{StaticResource Chip}" VerticalAlignment="Center" Margin="0,0,10,0">
                     <TextBlock x:Name="LoginChip" FontWeight="SemiBold" />
                 </Border>
+                <Button Content="Website ↗" Style="{StaticResource GhostButton}" Margin="0,0,4,0" Padding="10,6" ToolTip="Open twelvetesters.com" Click="Website_Click" />
+                <Button Content="Dashboard ↗" Style="{StaticResource GhostButton}" Margin="0,0,10,0" Padding="10,6" ToolTip="Open your Twelve Testers dashboard" Click="Dashboard_Click" />
                 <Button x:Name="RefreshButton" Style="{StaticResource PrimaryButton}"
                         FontSize="16" Padding="16,7" Click="CheckNow_Click">
                     <StackPanel Orientation="Horizontal">

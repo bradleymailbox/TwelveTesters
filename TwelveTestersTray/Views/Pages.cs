@@ -167,6 +167,34 @@ internal static class PageUi
         return button;
     }
 
+    /// <summary>An app's icon at a fixed size. Shows a coloured letter tile until the picture has loaded
+    /// (and keeps it if the picture can't be loaded, e.g. no WebP codec).</summary>
+    public static Border AppIcon(string? url, string name, double size = 28)
+    {
+        var letter = new TextBlock { Text = string.IsNullOrEmpty(name) ? "?" : name.Trim()[..1].ToUpperInvariant(), FontWeight = FontWeights.Bold,
+            FontSize = size * 0.5, HorizontalAlignment = System.Windows.HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+        letter.SetResourceReference(TextBlock.ForegroundProperty, "CyanBrush");
+        var tile = new Border { Width = size, Height = size, CornerRadius = new CornerRadius(size * 0.22), ClipToBounds = true, Child = letter,
+            ToolTip = name, VerticalAlignment = VerticalAlignment.Center };
+        tile.SetResourceReference(Border.BackgroundProperty, "BgAltBrush");
+        if (Uri.TryCreate(url, UriKind.Absolute, out var uri))
+        {
+            try
+            {
+                var bmp = new System.Windows.Media.Imaging.BitmapImage();
+                bmp.BeginInit();
+                bmp.UriSource = uri;
+                bmp.DecodePixelWidth = (int)(size * 2);
+                bmp.CacheOption = System.Windows.Media.Imaging.BitmapCacheOption.OnLoad;
+                bmp.EndInit();
+                void Show() => tile.Child = new Image { Source = bmp, Stretch = Stretch.UniformToFill };
+                if (bmp.IsDownloading) bmp.DownloadCompleted += (_, _) => Show(); else Show();
+            }
+            catch (Exception ex) when (ex is NotSupportedException or IOException or InvalidOperationException or ArgumentException) { /* keep the letter tile */ }
+        }
+        return tile;
+    }
+
     /// <summary>A small heading for a group of controls.</summary>
     public static TextBlock Heading(string value)
     {
@@ -217,7 +245,9 @@ public sealed class TodayView : UserControl, IRefreshablePage
             ((FrameworkElement)row.Children[1]).Margin = new Thickness(8, 0, 0, 0);
             list.Children.Add(PageUi.CompactCard(row));
         }
-        if (app.CheckinConfirming) list.Children.Add(PageUi.Line("Confirming a check-in in the background…"));
+        if (app.QueuedCaptures > 0) list.Children.Add(PageUi.Line($"{app.QueuedCaptures} app{(app.QueuedCaptures == 1 ? "" : "s")} waiting to be captured on the phone…"));
+        if (app.QueuedCheckins > 0) list.Children.Add(PageUi.Line($"{app.QueuedCheckins} check-in{(app.QueuedCheckins == 1 ? "" : "s")} submitting in the background…"));
+        else if (app.CheckinConfirming) list.Children.Add(PageUi.Line("Confirming a check-in in the background…"));
         var any = false;
         foreach (var session in snap.ActiveSessions)
         {
@@ -226,6 +256,9 @@ public sealed class TodayView : UserControl, IRefreshablePage
             if (entry != null && entry.At.Date != DateTime.Today) entry = null; // only today's answers
             var card = new StackPanel();
             var head = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal };
+            var fbIcon = PageUi.AppIcon(session.Icon, session.App, 18);
+            fbIcon.Margin = new Thickness(0, 0, 6, 0);
+            head.Children.Add(fbIcon);
             head.Children.Add(PageUi.Line(session.App, muted: false, size: 13, weight: FontWeights.SemiBold));
             var mark = new TextBlock { Text = state.Checkin, Margin = new Thickness(8, 1, 0, 0), FontSize = 12, ToolTip = "Today's check-in" };
             mark.SetResourceReference(TextBlock.ForegroundProperty, state.Checkin == "✓" ? "SuccessBrush" : "MutedBrush");
@@ -306,21 +339,28 @@ public sealed class TodayView : UserControl, IRefreshablePage
             todoList.Children.Add(PageUi.Card(PageUi.Text("All done for today ✓")));
         foreach (var todo in app.Todos)
         {
+            // One tight line per to-do: bold title, muted detail trimmed to fit (full text in the tooltip).
             var row = new Grid();
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            var text = new StackPanel();
-            text.Children.Add(PageUi.Line(todo.Title, muted: false, size: 14, weight: FontWeights.SemiBold));
-            text.Children.Add(PageUi.Line(todo.Detail));
+            var text = new TextBlock { FontSize = 13, TextTrimming = TextTrimming.CharacterEllipsis, TextWrapping = TextWrapping.NoWrap,
+                VerticalAlignment = VerticalAlignment.Center, ToolTip = todo.Title + "\n" + todo.Detail };
+            text.Inlines.Add(new System.Windows.Documents.Run(todo.Title) { FontWeight = FontWeights.SemiBold });
+            var detailRun = new System.Windows.Documents.Run("  —  " + todo.Detail) { FontSize = 12 };
+            detailRun.SetResourceReference(System.Windows.Documents.TextElement.ForegroundProperty, "MutedBrush");
+            text.Inlines.Add(detailRun);
             row.Children.Add(text);
-            var buttons = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(12, 0, 0, 0) };
+            var buttons = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(10, 0, 0, 0) };
             buttons.Children.Add(PageUi.Small("Open", () => app.OpenItem(todo), "info"));
             var dismiss = PageUi.Small("Dismiss", () => app.DismissTodo(todo));
             dismiss.ToolTip = "Already done? Hide this until it changes.";
             buttons.Children.Add(dismiss);
             Grid.SetColumn(buttons, 1);
             row.Children.Add(buttons);
-            todoList.Children.Add(PageUi.CompactCard(row));
+            var card = PageUi.CompactCard(row);
+            card.Padding = new Thickness(10, 2, 8, 2);
+            card.Margin = new Thickness(0, 0, 0, 3);
+            todoList.Children.Add(card);
         }
         if (app.HiddenTodoCount > 0)
         {
@@ -355,6 +395,10 @@ public sealed class TodayView : UserControl, IRefreshablePage
 
             var info = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             var header = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal };
+            var theirIcon = PageUi.AppIcon(session.Icon, session.App, 24);
+            theirIcon.Margin = new Thickness(0, 0, 8, 0);
+            theirIcon.ToolTip = $"{session.App} — the app you test (by {session.Partner})";
+            header.Children.Add(theirIcon);
             header.Children.Add(PageUi.Line(session.App, muted: false, size: 14, weight: FontWeights.SemiBold));
             var chipText = new TextBlock { Text = state.Stage, FontSize = 11, FontWeight = FontWeights.SemiBold };
             chipText.SetResourceReference(TextBlock.ForegroundProperty, state.BrushKey);
@@ -363,7 +407,20 @@ public sealed class TodayView : UserControl, IRefreshablePage
             chip.Margin = new Thickness(8, 1, 0, 0);
             header.Children.Add(chip);
             info.Children.Add(header);
-            info.Children.Add(PageUi.Line($"{session.Partner}  ·  {session.DaysLeft}  ·  {session.MyStatus}"));
+            // Who tests what: you test their app, they test yours.
+            var swap = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, Margin = new Thickness(0, 2, 0, 1) };
+            swap.Children.Add(PageUi.Line($"you test {session.App}", size: 12));
+            swap.Children.Add(PageUi.Line("  ⇄  ", size: 12));
+            if (!string.IsNullOrEmpty(session.MyApp))
+            {
+                var mine = PageUi.AppIcon(session.MyIcon, session.MyApp, 16);
+                mine.Margin = new Thickness(0, 1, 5, 0);
+                swap.Children.Add(mine);
+                swap.Children.Add(PageUi.Line($"{session.Partner} tests {session.MyApp}", size: 12));
+            }
+            else swap.Children.Add(PageUi.Line($"{session.Partner} tests yours", size: 12));
+            info.Children.Add(swap);
+            info.Children.Add(PageUi.Line($"{session.DaysLeft}  ·  {session.MyStatus}"));
             info.Children.Add(PageUi.Line($"Installed {state.Installed}  ·  Opened today {state.Opened}  ·  Check-in {state.Checkin}"));
             var packageKnown = !string.IsNullOrWhiteSpace(session.Package);
             if (!packageKnown) info.Children.Add(PageUi.Line("Package unknown — run Check now or open the session page to finish setup."));
@@ -389,7 +446,11 @@ public sealed class TodayView : UserControl, IRefreshablePage
             if (app.Capture.IsRunning(session))
                 actions.Children.Add(PageUi.Small("Stop", () => { app.Capture.Stop(); PageUi.Window.Navigate("Testing", session); }, "danger"));
             var dayOne = state.Stage == "Day 1 check-in";
-            var checkIn = PageUi.Small(dayOne ? "Capture & check in" : "Check in", () => PageUi.Window.Navigate("Checkin", session, autoStart: true), dayOne ? "success" : "warn");
+            var checkIn = PageUi.Small(dayOne ? "Capture & check in" : "Check in", () =>
+            {
+                if (dayOne) PageUi.Window.Navigate("Checkin", session, autoStart: true);
+                else { app.EnqueueCapture(session); app.ShowNotice($"{session.App} queued: capture, then submit. Keep going — results show in the Feedback column."); }
+            }, dayOne ? "success" : "warn");
             checkIn.IsEnabled = !missing;
             checkIn.ToolTip = missing ? installFirst : "Opens the app on the phone and takes the screenshot for the check-in.";
             actions.Children.Add(checkIn);
@@ -700,6 +761,8 @@ public sealed class CheckinView : UserControl, IRefreshablePage
     private (SessionInfo Session, bool AutoCapture)? queued;
     private bool canConfirm;
     private Snapshot? loadedSnapshot;
+    private readonly HashSet<string> batchSelected = new();
+    private readonly StackPanel batchPanel = new();
 
     public CheckinView(TrayContext app)
     {
@@ -707,6 +770,7 @@ public sealed class CheckinView : UserControl, IRefreshablePage
         model = new CheckinViewModel(app);
         DataContext = model;
         Content = PageUi.Scroll(body);
+        body.Children.Add(PageUi.Card(batchPanel));
         body.Children.Add(PageUi.Text("Capture a fresh screenshot and confirm the site's check-in."));
         body.Children.Add(sessions);
         body.Children.Add(joined);
@@ -783,15 +847,71 @@ public sealed class CheckinView : UserControl, IRefreshablePage
             sessions.SelectedItem = app.Snapshot?.Sessions.FirstOrDefault(s => s.Url == selected) ?? app.Snapshot?.Sessions.FirstOrDefault();
         }
         model.Refresh();
+        RebuildBatch();
         var daily = model.Session != null && !Snapshot.IsSetupStage(model.Session);
         joined.Visibility = daily ? Visibility.Collapsed : Visibility.Visible;
         pickButton.Visibility = daily ? Visibility.Collapsed : Visibility.Visible;
         uploadButton.Visibility = daily ? Visibility.Collapsed : Visibility.Visible;
-        captureButton.Content = daily ? "Start daily check-in and capture" : "Capture on phone";
+        captureButton.Content = daily ? "Capture and queue check-in" : "Capture on phone";
         captureButton.IsEnabled = !busy && model.Session?.Package != null;
         captureScreenButton.IsEnabled = !busy && model.Session != null;
         uploadButton.IsEnabled = !busy && file != null;
         confirmButton.IsEnabled = !busy && canConfirm;
+    }
+
+    /// <summary>Batch capture: tick apps, let the phone cycle through them, then submit what was captured.</summary>
+    private void RebuildBatch()
+    {
+        batchPanel.Children.Clear();
+        batchPanel.Children.Add(PageUi.Line("Batch capture", muted: false, size: 15, weight: FontWeights.SemiBold));
+        var snap = app.Snapshot;
+        if (snap is not { SignedIn: true }) { batchPanel.Children.Add(PageUi.Line("Appears once you're signed in.")); return; }
+        if (snap.Device is not { Connected: true }) { batchPanel.Children.Add(PageUi.Line("Connect the phone to capture a batch.")); return; }
+        batchPanel.Children.Add(PageUi.Line("Opens each ticked app on the phone and takes its screenshot, one after another. Nothing is submitted until you press Submit."));
+        var eligible = snap.DailySessions
+            .Where(x => !string.IsNullOrEmpty(x.Package) && !snap.SiteCheckinDone.Contains(x.Id) && !snap.Device.IsMissing(x.Package))
+            .ToList();
+        batchSelected.IntersectWith(eligible.Select(x => x.Url));
+        if (eligible.Count == 0) { batchPanel.Children.Add(PageUi.Line("Every app is checked in, or none is ready on the phone.")); return; }
+
+        var buttons = new WrapPanel { Margin = new Thickness(0, 6, 0, 6) };
+        batchPanel.Children.Add(buttons);
+        var captureBtn = PageUi.Button("", () => { }, "info");
+        void Label() => captureBtn.Content = app.QueuedCaptures > 0 ? $"Capturing… ({app.QueuedCaptures} left)" : $"Capture selected ({batchSelected.Count})";
+        Label();
+        captureBtn.IsEnabled = batchSelected.Count > 0 && app.QueuedCaptures == 0;
+        captureBtn.Click += (_, _) =>
+        {
+            foreach (var x in eligible.Where(x => batchSelected.Contains(x.Url))) app.EnqueueCapture(x, autoSubmit: false);
+        };
+        buttons.Children.Add(PageUi.Button("Select all", () => { batchSelected.UnionWith(eligible.Select(x => x.Url)); RebuildBatch(); }));
+        buttons.Children.Add(PageUi.Button("Select none", () => { batchSelected.Clear(); RebuildBatch(); }));
+        buttons.Children.Add(captureBtn);
+        var stop = PageUi.Button("Stop", () => app.StopCapturing(), "danger");
+        stop.IsEnabled = app.QueuedCaptures > 0;
+        buttons.Children.Add(stop);
+        var ready = app.Captured.Count;
+        var submit = PageUi.Button($"Submit captured ({ready})", () =>
+        {
+            var n = app.SubmitCaptured();
+            app.ShowNotice($"{n} check-in{(n == 1 ? "" : "s")} submitting in the background — results show in Today's Feedback column.");
+        }, "success");
+        submit.IsEnabled = ready > 0;
+        buttons.Children.Add(submit);
+
+        var list = new WrapPanel();
+        foreach (var x in eligible)
+        {
+            var url = x.Url;
+            string state = app.Captured.TryGetValue(url, out var cap) ? $"captured {cap.At:HH:mm}"
+                : app.IsQueuedForCapture(x) ? "waiting"
+                : app.Settings.FeedbackByApp.TryGetValue(url, out var fb) && fb.At.Date == DateTime.Today && fb.Kind == "problem" ? "problem" : "";
+            var box = new CheckBox { Content = state.Length == 0 ? x.App : $"{x.App}  ·  {state}", IsChecked = batchSelected.Contains(url), Width = 300, Margin = new Thickness(0, 2, 8, 2) };
+            box.Checked += (_, _) => { batchSelected.Add(url); Label(); captureBtn.IsEnabled = app.QueuedCaptures == 0; };
+            box.Unchecked += (_, _) => { batchSelected.Remove(url); Label(); captureBtn.IsEnabled = batchSelected.Count > 0 && app.QueuedCaptures == 0; };
+            list.Children.Add(box);
+        }
+        batchPanel.Children.Add(list);
     }
 
     /// <summary>A step that finished while you were on another page reports itself as a banner.</summary>
@@ -875,15 +995,11 @@ public sealed class CheckinView : UserControl, IRefreshablePage
         {
             if (daily)
             {
-                var result = await app.BeginDailyCheckinAsync(session, async () =>
-                {
-                    var (png, error) = await app.Adb.CaptureAppAsync(session.Package);
-                    if (error != null) return (null, DateTime.Now, error);
-                    var path = SaveShot(session, png!, "checkin");
-                    SetFile(path, capturedAt);
-                    return (path, capturedAt, null);
-                });
-                ShowResult(result);
+                // Capture and submission both run from background queues; this page stays free.
+                app.EnqueueCapture(session);
+                status.Text = $"{session.App} queued for capture ({app.QueuedCaptures} waiting for the phone). Pick another app and queue it too.";
+                details.Text = "";
+                canConfirm = false;
             }
             else
             {
