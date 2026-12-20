@@ -94,6 +94,9 @@
         </Border>
 
         <!-- ================= Footer ================= -->
-        <TextBlock x:Name="PhoneLine" Grid.Row="3" Style="{StaticResource Muted}" Margin="4,8,0,0" />
+        <StackPanel Grid.Row="3" Orientation="Horizontal" Margin="4,8,0,0">
+            <TextBlock x:Name="PhoneLine" Style="{StaticResource Muted}" VerticalAlignment="Center" Margin="0,0,8,0" />
+            <ComboBox x:Name="DevicePicker" MinWidth="320" DropDownOpened="DevicePicker_DropDownOpened" SelectionChanged="DevicePicker_SelectionChanged" />
+        </StackPanel>
     </Grid>
 </Window>

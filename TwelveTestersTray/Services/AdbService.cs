@@ -69,7 +69,7 @@ public sealed class AdbService
         set => Volatile.Write(ref preferredSerial, string.IsNullOrWhiteSpace(value) ? null : value.Trim());
     }
 
-    public sealed record PhoneInfo(string Serial, string State, string? Model);
+    public sealed record PhoneInfo(string Serial, string State, string? Model, string? AndroidVersion = null);
 
     /// <summary>Every device adb can see, with the model name for the ready ones.</summary>
     public Task<List<PhoneInfo>> ListDevicesAsync(CancellationToken ct = default) => Task.Run(async () =>
@@ -81,11 +81,16 @@ public sealed class AdbService
             if (exe == null) return list;
             foreach (var d in Devices(await RunAsync(exe, ["devices"], ct).ConfigureAwait(false)))
             {
-                string? model = null;
+                string? model = null, android = null;
                 if (d[1] == "device")
-                    try { model = (await ShellAsync(new(exe, d[0]), ct, "getprop", "ro.product.model").ConfigureAwait(false)).Trim(); }
+                    try
+                    {
+                        var phone = new Connection(exe, d[0]);
+                        model = (await ShellAsync(phone, ct, "getprop", "ro.product.model").ConfigureAwait(false)).Trim();
+                        android = (await ShellAsync(phone, ct, "getprop", "ro.build.version.release").ConfigureAwait(false)).Trim();
+                    }
                     catch (Exception ex) when (ex is not OperationCanceledException) { }
-                list.Add(new PhoneInfo(d[0], d[1], model));
+                list.Add(new PhoneInfo(d[0], d[1], model, android));
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException) { Log.Write("Device list failed: " + ex.Message); }
@@ -124,6 +129,8 @@ public sealed class AdbService
                 var phone = await ConnectAsync(ct).ConfigureAwait(false);
                 status.AdbFound = status.Connected = true;
                 status.Model = (await ShellAsync(phone, ct, "getprop", "ro.product.model").ConfigureAwait(false)).Trim();
+                try { status.AndroidVersion = (await ShellAsync(phone, ct, "getprop", "ro.build.version.release").ConfigureAwait(false)).Trim(); }
+                catch (Exception ex) when (ex is not OperationCanceledException) { }
                 status.Installed = ParsePackages(await ShellAsync(phone, ct, "pm", "list", "packages").ConfigureAwait(false));
                 if (wanted.Count > 0)
                 {

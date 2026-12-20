@@ -145,8 +145,10 @@ public partial class MainWindow : Window
         LoginChip.SetResourceReference(System.Windows.Controls.TextBlock.ForegroundProperty, snap?.SignedIn == true ? "SuccessBrush" : "WarningBrush");
         PhoneLine.Text = !controller.Settings.DeviceChecks ? "Phone checks off"
             : snap == null ? "Phone: awaiting first check"
-            : snap?.Device is { Connected: true } phone ? "Phone: " + phone.Name
+            : snap?.Device is { Connected: true } phone ? "Phone: " + phone.Name + (string.IsNullOrEmpty(phone.AndroidVersion) ? "" : " · Android " + phone.AndroidVersion)
             : snap?.Device is { AdbFound: false } ? "ADB not found" : "No phone connected";
+        DevicePicker.Visibility = controller.Settings.DeviceChecks ? Visibility.Visible : Visibility.Collapsed;
+        if (!devicesLoaded && controller.Settings.DeviceChecks) _ = LoadDevicesAsync();
         RefreshStats(snap);
         RefreshButton.IsEnabled = !controller.IsChecking;
         RefreshLabel.Text = controller.IsChecking ? "Checking…" : "Check now";
@@ -162,6 +164,54 @@ public partial class MainWindow : Window
             }
         }
         else RefreshIcon.RenderTransform = System.Windows.Media.Transform.Identity;
+    }
+
+    private sealed record DeviceItem(string? Serial, string Label)
+    {
+        public override string ToString() => Label;
+    }
+
+    private bool devicesLoaded, loadingDevices;
+
+    private void DevicePicker_DropDownOpened(object? sender, EventArgs e) => _ = LoadDevicesAsync();
+
+    private async Task LoadDevicesAsync()
+    {
+        if (controller == null || loadingDevices) return;
+        loadingDevices = true;
+        try
+        {
+            var devices = await controller.Adb.ListDevicesAsync();
+            var current = controller.Settings.DeviceSerial;
+            var items = new List<DeviceItem> { new(null, "Auto (first connected)") };
+            foreach (var d in devices)
+            {
+                var label = string.IsNullOrEmpty(d.Model) ? d.Serial : d.Model;
+                if (!string.IsNullOrEmpty(d.AndroidVersion)) label += " · Android " + d.AndroidVersion;
+                label += " · " + d.Serial;
+                if (d.State != "device") label += $" ({d.State})";
+                items.Add(new(d.Serial, label));
+            }
+            if (current != null && devices.All(d => d.Serial != current)) items.Add(new(current, current + " (not connected)"));
+            syncingDevices = true;
+            DevicePicker.ItemsSource = items;
+            DevicePicker.SelectedItem = items.FirstOrDefault(i => i.Serial == current) ?? items[0];
+            syncingDevices = false;
+            devicesLoaded = true;
+        }
+        finally { loadingDevices = false; }
+    }
+
+    private bool syncingDevices;
+
+    private void DevicePicker_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (syncingDevices || controller == null || DevicePicker.SelectedItem is not DeviceItem item) return;
+        if (item.Serial == controller.Settings.DeviceSerial) return;
+        controller.Settings.DeviceSerial = item.Serial;
+        controller.Settings.Save();
+        controller.Adb.PreferredSerial = item.Serial;
+        _ = controller.CheckNowAsync();
     }
 
     /// <summary>Header stats bar: today's to-do progress plus the site counters.</summary>

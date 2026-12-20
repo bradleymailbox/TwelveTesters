@@ -5,6 +5,7 @@ public class DeviceStatus
     public bool AdbFound { get; set; }
     public bool Connected { get; set; }
     public string? Model { get; set; }
+    public string? AndroidVersion { get; set; }
     public string? Problem { get; set; }
     public HashSet<string> Installed { get; set; } = new();
     public Dictionary<string, DateTime> LastOpened { get; set; } = new();
