@@ -14,6 +14,8 @@ public class Settings
     /// state that matters (counts, dates), so a changed key is a new item.</summary>
     public Dictionary<string, string> DismissedTodos { get; set; } = new();
     public string? AdbPath { get; set; }
+    /// <summary>adb serial of the phone to use when several are connected; null = first connected.</summary>
+    public string? DeviceSerial { get; set; }
     /// <summary>Session URL → Play package name (join links disappear once a session moves on, so cache them).</summary>
     public Dictionary<string, string> PackageBySession { get; set; } = new();
     /// <summary>Bumped when the package scraper was fixed, so a cache filled by a broken scraper is thrown away once.
@@ -153,8 +155,30 @@ public class SessionInfo
 
     public override string ToString() => App;
 
+    /// <summary>Parses the site's "Day N of M" into its parts; null when the text isn't in that form.</summary>
+    public (int Day, int Total)? DayProgress =>
+        System.Text.RegularExpressions.Regex.Match(DaysLeft ?? "", @"Day\s+(\d+)\s+of\s+(\d+)", System.Text.RegularExpressions.RegexOptions.IgnoreCase) is { Success: true } m
+        && int.Parse(m.Groups[2].Value) > 0 ? (int.Parse(m.Groups[1].Value), int.Parse(m.Groups[2].Value)) : null;
+
     /// <summary>Session id (also used by the check-in and feedback pages).</summary>
     public string Id => Url.TrimEnd('/').Split('/').Last();
+
+    /// <summary>Play Store page of the app you test (the "Install from Play Store" step).
+    /// Taken from the links Twelve Testers provides for the app; built from the package name until those are read.</summary>
+    public string? PlayUrl
+    {
+        get => playUrl ?? (string.IsNullOrWhiteSpace(Package) ? null : "https://play.google.com/store/apps/details?id=" + Package);
+        set => playUrl = value;
+    }
+    /// <summary>Web opt-in page for the test track (the "Opt in on the web" step); same sourcing as <see cref="PlayUrl"/>.</summary>
+    public string? OptInUrl
+    {
+        get => optInUrl ?? (string.IsNullOrWhiteSpace(Package) ? null : "https://play.google.com/apps/testing/" + Package);
+        set => optInUrl = value;
+    }
+    /// <summary>The tester Google Group link Twelve Testers gives for this app (null until read from the session page).</summary>
+    public string? GroupUrl { get; set; }
+    private string? playUrl, optInUrl;
 
     /// <summary>The site's "submit report" page for this app (same id as the session).</summary>
     public string FeedbackUrl =>
@@ -193,6 +217,10 @@ public class SessionMeta
 {
     public string MyApp { get; set; } = "";
     public string MyIcon { get; set; } = "";
+    /// <summary>The links Twelve Testers provides for the app you test, read from the session page's "Copy link" buttons.</summary>
+    public string? GroupUrl { get; set; }
+    public string? OptInUrl { get; set; }
+    public string? PlayUrl { get; set; }
 }
 
 /// <summary>What the site said about the latest check-in for one app.</summary>

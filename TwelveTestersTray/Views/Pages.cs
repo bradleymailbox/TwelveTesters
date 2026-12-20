@@ -420,7 +420,17 @@ public sealed class TodayView : UserControl, IRefreshablePage
             }
             else swap.Children.Add(PageUi.Line($"{session.Partner} tests yours", size: 12));
             info.Children.Add(swap);
-            info.Children.Add(PageUi.Line($"{session.DaysLeft}  ·  {session.MyStatus}"));
+            var dayRow = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal };
+            dayRow.Children.Add(PageUi.Line($"{session.DaysLeft}  ·  {session.MyStatus}"));
+            if (session.DayProgress is var (day, totalDays))
+            {
+                var dayBar = new System.Windows.Controls.ProgressBar { Minimum = 0, Maximum = totalDays, Value = Math.Min(day, totalDays), Width = 90, Height = 6,
+                    Margin = new Thickness(10, 2, 0, 0), VerticalAlignment = VerticalAlignment.Center,
+                    ToolTip = $"Day {day} of {totalDays} — {Math.Max(totalDays - day, 0)} to go" };
+                dayBar.SetResourceReference(System.Windows.Controls.Primitives.RangeBase.ForegroundProperty, day >= totalDays ? "SuccessBrush" : "CyanBrush");
+                dayRow.Children.Add(dayBar);
+            }
+            info.Children.Add(dayRow);
             info.Children.Add(PageUi.Line($"Installed {state.Installed}  ·  Opened today {state.Opened}  ·  Check-in {state.Checkin}"));
             var packageKnown = !string.IsNullOrWhiteSpace(session.Package);
             if (!packageKnown) info.Children.Add(PageUi.Line("Package unknown — run Check now or open the session page to finish setup."));
@@ -459,11 +469,31 @@ public sealed class TodayView : UserControl, IRefreshablePage
             var shot = PageUi.Small("Screenshot", () => _ = ScreenshotAsync(session), "info");
             shot.ToolTip = "Capture what is on the phone screen now, save it in this app's folder and copy its path.";
             actions.Children.Add(shot);
+            var group = PageUi.Small("Join group", () => TrayContext.OpenUrl(session.GroupUrl!), "info");
+            group.IsEnabled = session.GroupUrl != null;
+            group.ToolTip = session.GroupUrl != null ? "Open the tester Google Group link Twelve Testers provides for this app."
+                : "The group link hasn't been read from the session page yet — run Check now, or use Open session page.";
+            actions.Children.Add(group);
+            var optIn = PageUi.Small("Opt in",() => TrayContext.OpenUrl(session.OptInUrl!), "info");
+            optIn.IsEnabled = packageKnown;
+            optIn.ToolTip = packageKnown ? "Open the Play opt-in page for this test in your browser." : "The app's package name is not known yet.";
+            actions.Children.Add(optIn);
+            var playPage = PageUi.Small("Play page", () => TrayContext.OpenUrl(session.PlayUrl!), "info");
+            playPage.IsEnabled = packageKnown;
+            playPage.ToolTip = packageKnown ? "Open the app's Play Store page in your browser." : "The app's package name is not known yet.";
+            actions.Children.Add(playPage);
             var more = PageUi.Small("⋯", () => { });
             var menu = new ContextMenu();
             var sessionLink = new MenuItem { Header = "Open session page" };
             sessionLink.Click += (_, _) => TrayContext.OpenUrl(session.Url);
             menu.Items.Add(sessionLink);
+            var optInPhone = new MenuItem { Header = "Open opt-in page on phone", IsEnabled = packageKnown };
+            optInPhone.Click += async (_, _) =>
+            {
+                var error = await app.Adb.OpenOptInPageAsync(session.Package!);
+                app.ShowNotice(error ?? $"Opened the {session.App} opt-in page on your phone.");
+            };
+            menu.Items.Add(optInPhone);
             var unmark = new MenuItem { Header = "Unmark tested" };
             unmark.Click += (_, _) => { app.Settings.Unconfirm(session.Url); app.RefreshFromSettings(); };
             menu.Items.Add(unmark);
@@ -1210,6 +1240,32 @@ public sealed class SettingsView : UserControl, IRefreshablePage
         var phoneSection = Sec("phone", "Phone");
         phoneSection.Children.Add(PageUi.Button($"Phone checks: {(app.Settings.DeviceChecks ? "On" : "Off")}", () =>
         { app.Settings.DeviceChecks = !app.Settings.DeviceChecks; app.Settings.Save(); _ = app.CheckNowAsync(); Refresh(); }));
+        phoneSection.Children.Add(PageUi.Text("Phone to use"));
+        var devicePanel = new WrapPanel();
+        phoneSection.Children.Add(devicePanel);
+        async void LoadDevices()
+        {
+            var devices = await app.Adb.ListDevicesAsync();
+            devicePanel.Children.Clear();
+            void Pick(string? serial)
+            {
+                app.Settings.DeviceSerial = serial; app.Settings.Save(); app.Adb.PreferredSerial = serial;
+                _ = app.CheckNowAsync(); LoadDevices();
+            }
+            var current = app.Settings.DeviceSerial;
+            devicePanel.Children.Add(PageUi.Button($"Auto (first connected){(current == null ? " ✓" : "")}", () => Pick(null)));
+            foreach (var d in devices)
+            {
+                var label = string.IsNullOrEmpty(d.Model) ? d.Serial : $"{d.Model} · {d.Serial}";
+                if (d.State != "device") label += $" ({d.State})";
+                devicePanel.Children.Add(PageUi.Button($"{label}{(current == d.Serial ? " ✓" : "")}", () => Pick(d.Serial)));
+            }
+            if (current != null && devices.All(d => d.Serial != current))
+                devicePanel.Children.Add(PageUi.Button($"{current} (not connected) ✓", () => { }));
+            devicePanel.Children.Add(PageUi.Button("Rescan", LoadDevices));
+            PageUi.TintSelected(devicePanel);
+        }
+        LoadDevices();
         var adb = new TextBox { Text = app.Settings.AdbPath ?? "", Tag = "Auto-detect (leave empty)", MinWidth = 320, Margin = new Thickness(0, 0, 0, 8) };
         phoneSection.Children.Add(PageUi.Text($"ADB path · Found at {app.Adb.AdbPath ?? "not found"}"));
         phoneSection.Children.Add(adb);

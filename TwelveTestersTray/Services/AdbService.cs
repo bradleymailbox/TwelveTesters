@@ -61,11 +61,51 @@ public sealed class AdbService
         .Select(line => line.Trim().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
         .Where(parts => parts.Length >= 2 && parts[0] != "List" && parts[0] != "*").ToList();
 
+    private string? preferredSerial;
+    /// <summary>Serial of the phone to use when several are connected; null/empty = the first ready one.</summary>
+    public string? PreferredSerial
+    {
+        get => Volatile.Read(ref preferredSerial);
+        set => Volatile.Write(ref preferredSerial, string.IsNullOrWhiteSpace(value) ? null : value.Trim());
+    }
+
+    public sealed record PhoneInfo(string Serial, string State, string? Model);
+
+    /// <summary>Every device adb can see, with the model name for the ready ones.</summary>
+    public Task<List<PhoneInfo>> ListDevicesAsync(CancellationToken ct = default) => Task.Run(async () =>
+    {
+        var list = new List<PhoneInfo>();
+        try
+        {
+            var exe = ResolvePath();
+            if (exe == null) return list;
+            foreach (var d in Devices(await RunAsync(exe, ["devices"], ct).ConfigureAwait(false)))
+            {
+                string? model = null;
+                if (d[1] == "device")
+                    try { model = (await ShellAsync(new(exe, d[0]), ct, "getprop", "ro.product.model").ConfigureAwait(false)).Trim(); }
+                    catch (Exception ex) when (ex is not OperationCanceledException) { }
+                list.Add(new PhoneInfo(d[0], d[1], model));
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException) { Log.Write("Device list failed: " + ex.Message); }
+        return list;
+    }, ct);
+
     private async Task<Connection> ConnectAsync(CancellationToken ct)
     {
         var exe = ResolvePath() ?? throw new IOException("ADB not found. Set its location in Settings.");
         var devices = Devices(await RunAsync(exe, ["devices"], ct).ConfigureAwait(false));
-        var ready = devices.FirstOrDefault(d => d[1] == "device");
+        var wanted = PreferredSerial;
+        var ready = wanted == null ? devices.FirstOrDefault(d => d[1] == "device")
+            : devices.FirstOrDefault(d => d[1] == "device" && d[0] == wanted);
+        if (ready == null && wanted != null)
+        {
+            var other = devices.FirstOrDefault(d => d[0] == wanted);
+            throw new IOException(other == null
+                ? $"The selected phone ({wanted}) isn't connected. Pick another in Settings, or choose Auto."
+                : $"The selected phone ({wanted}) is {other[1]} — unlock it and tap Allow, or reconnect the cable.");
+        }
         if (ready == null) throw new IOException(devices.Any(d => d[1] == "unauthorized")
             ? "Phone connected but USB debugging isn't allowed — unlock it and tap Allow."
             : devices.Any(d => d[1] == "offline") ? "Phone shows as offline — reconnect the USB cable."
@@ -212,6 +252,14 @@ public sealed class AdbService
     {
         await ShellAsync(phone, token, "input", "keyevent", "KEYCODE_WAKEUP").ConfigureAwait(false);
         await ShellAsync(phone, token, "am", "start", "-a", "android.intent.action.VIEW", "-d", $"market://details?id={package}", "-p", "com.android.vending").ConfigureAwait(false);
+        return null;
+    }, ct);
+
+    /// <summary>Opens the app's web opt-in page in the phone's browser.</summary>
+    public Task<string?> OpenOptInPageAsync(string package, CancellationToken ct = default) => ActionAsync(package, async (phone, token) =>
+    {
+        await ShellAsync(phone, token, "input", "keyevent", "KEYCODE_WAKEUP").ConfigureAwait(false);
+        await ShellAsync(phone, token, "am", "start", "-a", "android.intent.action.VIEW", "-d", $"https://play.google.com/apps/testing/{package}").ConfigureAwait(false);
         return null;
     }, ct);
 

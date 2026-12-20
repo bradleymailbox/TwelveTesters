@@ -167,10 +167,11 @@ public partial class MainWindow : Window
     /// <summary>Header stats bar: today's to-do progress plus the site counters.</summary>
     private void RefreshStats(Snapshot? snap)
     {
-        var (done, total) = controller!.TodoProgress;
+        // Progress counts only the daily check-ins (done today vs. done + still due), not the rest of the to-do list.
+        var (done, total, _) = controller!.CheckinStats;
         ProgressBar.Value = total == 0 ? 0 : (double)done / total;
-        ProgressText.Text = total == 0 ? (snap?.SignedIn == true ? "Nothing to do" : "No data yet")
-            : done >= total ? $"All done · {done}/{total}" : $"{done} of {total} done";
+        ProgressText.Text = total == 0 ? (snap?.SignedIn == true ? "No check-ins due" : "No data yet")
+            : done >= total ? $"All check-ins done · {done}/{total}" : $"{done} of {total} check-ins done";
         ProgressBar.SetResourceReference(System.Windows.Controls.Primitives.RangeBase.ForegroundProperty,
             total > 0 && done >= total ? "SuccessBrush" : "CyanBrush");
         StatsChips.Children.Clear();

@@ -10,6 +10,10 @@ public sealed class SiteBrowser : IDisposable
     public const string Base = "https://www.twelvetesters.com";
     static readonly JsonSerializerOptions JsonOpts = new() { PropertyNameCaseInsensitive = true };
     readonly SemaphoreSlim busy = new(1, 1);
+    /// <summary>Sessions whose Play package couldn't be found, and when (not retried for a few hours).</summary>
+    readonly Dictionary<string, DateTime> unresolved = new();
+    readonly HashSet<string> linksTried = new();
+    private sealed record SessionLinks(string? Group, string? OptIn, string? Play);
     private Task<CoreWebView2Environment>? environmentTask;
     public Task<CoreWebView2Environment> EnvironmentTask => environmentTask ??= CoreWebView2Environment.CreateAsync(null, Path.Combine(Settings.Dir, "WebView2"));
     private HwndSource? host;
@@ -106,11 +110,21 @@ public sealed class SiteBrowser : IDisposable
             }
 
             // Work out which Play package each session is for (needed for phone checks).
+            // Each uncached session costs several seconds, so a scrape only spends a limited time on them
+            // (the rest are picked up by later checks) and ones that came up empty aren't retried for a while.
+            var budget = System.Diagnostics.Stopwatch.StartNew();
             foreach (var x in snap.Sessions)
             {
                 if (packageCache.TryGetValue(x.Url, out var cached)) x.Package = cached;
-                if (metaCache.TryGetValue(x.Url, out var meta)) { x.MyApp = meta.MyApp; x.MyIcon = meta.MyIcon; }
-                if (x.Package != null && metaCache.ContainsKey(x.Url)) continue;
+                if (metaCache.TryGetValue(x.Url, out var meta))
+                {
+                    x.MyApp = meta.MyApp; x.MyIcon = meta.MyIcon;
+                    x.GroupUrl = meta.GroupUrl; x.OptInUrl = meta.OptInUrl ?? x.OptInUrl; x.PlayUrl = meta.PlayUrl ?? x.PlayUrl;
+                }
+                var linksRead = metaCache.TryGetValue(x.Url, out var cachedMeta) && cachedMeta.GroupUrl != null;
+                if (x.Package != null && metaCache.ContainsKey(x.Url) && (linksRead || linksTried.Contains(x.Url))) continue;
+                if (unresolved.TryGetValue(x.Url, out var failedAt) && DateTime.Now - failedAt < TimeSpan.FromHours(6)) continue;
+                if (budget.Elapsed > TimeSpan.FromSeconds(45)) { Log.Write("Package lookup: time budget used, the rest wait for the next check"); break; }
                 if (!Uri.TryCreate(x.Url, UriKind.Absolute, out var u)) continue;
                 if (await LoadAsync(u.AbsolutePath) != "ready") continue;
                 // Your own app in this swap ("YOUR APP" on the session page) — read once, then cached.
@@ -130,7 +144,27 @@ public sealed class SiteBrowser : IDisposable
                     x.Package = await EvalAsync<string?>(PackageJs);
                     if (string.IsNullOrEmpty(x.Package) && attempt >= 1) await EvalAsync<bool>(ShowJoinLinksJs);
                 }
-                if (!string.IsNullOrEmpty(x.Package)) packageCache[x.Url] = x.Package!;
+                // The links Twelve Testers provides: read from the "Copy link" buttons only (nothing is pressed that
+                // changes the session's progress). Tried once per run; the "Show join links" toggle reveals them.
+                if (linksTried.Add(x.Url) && !linksRead)
+                {
+                    SessionLinks? links = null;
+                    for (var attempt = 0; attempt < 5 && links?.Group == null; attempt++)
+                    {
+                        if (attempt > 0) await Task.Delay(600);
+                        links = await EvalAsync<SessionLinks>(LinksJs);
+                        if (links?.Group == null) await EvalAsync<bool>(ShowJoinLinksJs);
+                    }
+                    if (links != null && (links.Group != null || links.OptIn != null || links.Play != null))
+                    {
+                        var m = metaCache.TryGetValue(x.Url, out var existing) ? existing : (metaCache[x.Url] = new SessionMeta { MyApp = x.MyApp, MyIcon = x.MyIcon });
+                        m.GroupUrl = links.Group; m.OptInUrl = links.OptIn ?? m.OptInUrl; m.PlayUrl = links.Play ?? m.PlayUrl;
+                        x.GroupUrl = m.GroupUrl; x.OptInUrl = m.OptInUrl ?? x.OptInUrl; x.PlayUrl = m.PlayUrl ?? x.PlayUrl;
+                    }
+                    Log.Write($"Session {x.App}: links group={(x.GroupUrl != null)} optin={links?.OptIn != null} play={links?.Play != null}");
+                }
+                if (!string.IsNullOrEmpty(x.Package)) { packageCache[x.Url] = x.Package!; unresolved.Remove(x.Url); }
+                else unresolved[x.Url] = DateTime.Now;
                 Log.Write($"Session {x.App}: package {x.Package ?? "(not found)"}");
             }
 
@@ -280,14 +314,9 @@ public sealed class SiteBrowser : IDisposable
         }
     }
 
-    /// <summary>Set while a held check-in is a daily one (confirmation is verified on the check-in list).</summary>
-    string? pendingDailyId;
-
     /// <summary>
-    /// Daily check-in, part 1: on /dashboard/check-in/&lt;id&gt; press "All good — screenshot check-in"
-    /// (this starts the site's 10-minute timer), THEN run <paramref name="capture"/> so the screenshot is
-    /// taken inside that window, upload it and return the site's verdict. Finish with
-    /// <see cref="ConfirmInstallCheckinAsync"/> or <see cref="CancelInstallCheckin"/>.
+    /// Daily check-in, using the same requests the check-in page makes: start it (the site's 10-minute
+    /// timer), run <paramref name="capture"/>, upload the screenshot, then submit it. The page's text isn't used: it also shows the partner's "Checked in today".
     /// </summary>
     public async Task<InstallCheckResult> BeginDailyCheckinAsync(SessionInfo session,
         Func<Task<(string? File, DateTime At, string? Error)>> capture)
@@ -296,67 +325,31 @@ public sealed class SiteBrowser : IDisposable
         if (IsSignInOpen) return new() { Message = "Close the sign-in window first." };
         if (CheckinHeld) CancelInstallCheckin();
         await busy.WaitAsync();
-        bool keep = false;
         try
         {
-            if (await DailyStateAsync(session.Id) == "done")
-                return new() { Stage = "done", Message = "Already checked in on the site today." };
-
             if (await LoadAsync("/dashboard/check-in/today?start=" + session.Id) == "login")
                 return new() { Message = "Not signed in to Twelve Testers." };
 
-            var start = await EvalAsync<string>(StartDailyJs);
-            Log.Write($"Daily check-in: {session.App}, start={start}");
-            if (start == "no-button")
-                return new() { Message = "Couldn't find \"Start screenshot check-in\" on the check-in page (the site may have changed)." };
-
-            bool ready = false;
-            for (int i = 0; i < 40 && !ready; i++)
-            {
-                await Task.Delay(250);
-                ready = await EvalAsync<bool>("!!document.querySelector('main input[type=\"file\"]')");
-            }
-            if (!ready) return new() { Message = "The screenshot upload didn't appear after pressing \"All good\"." };
+            var id = JsonSerializer.Serialize(session.Id);
+            var res = await RunDailyAsync(DailyStartJs.Replace("__SUBMIT__", SubmitReviewJs).Replace("__ID__", id));
+            Log.Write($"Daily check-in: {session.App}, start ok={res.Ok} stage={res.Stage} msg={res.Message}");
+            if (!res.Ok || res.Stage == "done") return res;
+            var checkinId = res.Details;
 
             var (file, at, err) = await capture(); // the 10-minute timer is running now
             if (err != null || file == null) return new() { Message = err ?? "No screenshot was taken." };
 
             var data = JsonSerializer.Serialize(new
             {
+                sessionId = session.Id,
+                checkinId,
                 name = Path.GetFileName(file),
                 type = Path.GetExtension(file).ToLowerInvariant() is ".jpg" or ".jpeg" ? "image/jpeg" : "image/png",
                 b64 = Convert.ToBase64String(await File.ReadAllBytesAsync(file)),
                 lastModified = new DateTimeOffset(at).ToUnixTimeMilliseconds()
             });
-            await core.ExecuteScriptAsync(DailyUploadJs.Replace("__DATA__", data));
-
-            InstallCheckResult? res = null;
-            for (int i = 0; i < 360 && res == null; i++)
-            {
-                await Task.Delay(250);
-                res = await EvalAsync<InstallCheckResult>("window.__ttDc || null");
-            }
-            res ??= new() { Message = "The check-in page didn't respond in time." };
-
-            if (res.Ok && res.Stage == "saved")
-            {
-                // Daily check-ins save straight away (no confirm step). The list can lag a few seconds
-                // behind, so check it a few times before calling it a failure.
-                await Task.Delay(1500);
-                for (int i = 0; i < 6 && res.Stage != "done"; i++)
-                {
-                    if (await DailyStateAsync(session.Id) == "done") res.Stage = "done";
-                    else await Task.Delay(2000);
-                }
-                if (res.Stage != "done")
-                {
-                    res.Ok = false;
-                    res.Message = "The site didn't offer \"Confirm check-in\" and the check-in isn't showing as done yet — open the check-in page to look.";
-                }
-            }
-            Log.Write($"Daily check-in: ok={res.Ok} stage={res.Stage} confidence={res.Confidence} canConfirm={res.CanConfirm} msg={res.Message}");
-            keep = res.CanConfirm;
-            if (keep) pendingDailyId = session.Id;
+            res = await RunDailyAsync(DailyUploadJs.Replace("__SUBMIT__", SubmitReviewJs).Replace("__DATA__", data));
+            Log.Write($"Daily check-in: ok={res.Ok} stage={res.Stage} confidence={res.Confidence} msg={res.Message}");
             return res;
         }
         catch (Exception ex)
@@ -366,22 +359,21 @@ public sealed class SiteBrowser : IDisposable
         }
         finally
         {
-            if (keep) CheckinHeld = true;
-            else
-            {
-                if (!IsSignInOpen) core?.Navigate("about:blank");
-                busy.Release();
-            }
+            if (!IsSignInOpen) core?.Navigate("about:blank");
+            busy.Release();
         }
     }
 
-    /// <summary>"done", "due" or "missing" for one session on the check-in list (navigates there).</summary>
-    async Task<string> DailyStateAsync(string sessionId)
+    async Task<InstallCheckResult> RunDailyAsync(string js)
     {
-        if (await LoadAsync("/dashboard/sessions") != "ready") return "missing";
-        var list = await EvalAsync<CheckinList>(SessionsCheckinJs);
-        if (list == null) return "missing";
-        return list.Done.Contains(sessionId) ? "done" : list.Due.Contains(sessionId) ? "due" : "missing";
+        await core.ExecuteScriptAsync(js);
+        for (int i = 0; i < 360; i++) // up to 90 s (upload + server-side check)
+        {
+            await Task.Delay(250);
+            var res = await EvalAsync<InstallCheckResult>("window.__ttDc || null");
+            if (res != null) return res;
+        }
+        return new() { Message = "The site didn't respond in time — check the check-in page before retrying." };
     }
 
     /// <summary>Part 2: press "Confirm check-in" and wait for "Done today". Null on success, else an error.</summary>
@@ -393,23 +385,6 @@ public sealed class SiteBrowser : IDisposable
         try
         {
             await core.ExecuteScriptAsync(ConfirmCheckinJs);
-            if (pendingDailyId != null)
-            {
-                await Task.Delay(2500);
-                var err = await EvalAsync<string>(CheckinStateJs);
-                for (int i = 0; i < 4; i++)
-                {
-                    if (await DailyStateAsync(pendingDailyId) == "done")
-                    {
-                        Log.Write("Daily check-in: confirmed (shows as done on the check-in list)");
-                        return null;
-                    }
-                    await Task.Delay(2000);
-                }
-                return err != null && err.StartsWith("error:")
-                    ? "The site said: " + err[6..]
-                    : "The check-in isn't showing as done on the list yet — open Daily check-ins to look before trying again.";
-            }
             for (int i = 0; i < 60; i++)
             {
                 await Task.Delay(500);
@@ -438,7 +413,6 @@ public sealed class SiteBrowser : IDisposable
     {
         if (!CheckinHeld) return;
         CheckinHeld = false;
-        pendingDailyId = null;
         if (!IsSignInOpen) core?.Navigate("about:blank");
         busy.Release();
     }
@@ -737,7 +711,7 @@ public sealed class SiteBrowser : IDisposable
             const l = t.split('\n').map(s => s.trim()).filter(Boolean);
             const oi = l.findIndex(x => /^THEY OFFERED$/i.test(x));
             const fm = t.match(/From\s+(.+?)\s+·/);
-            return { from: fm ? fm[1] : '', theirApp: oi >= 0 ? (l[oi + 1] || '') : '' };
+            return { from: fm ? fm[1] : (l[0] && !/^(PENDING|NEW USER|THEY)/i.test(l[0]) ? l[0] : ''), theirApp: oi >= 0 ? (l[oi + 1] || '') : '' };
           }))()
         """;
 
@@ -774,7 +748,43 @@ public sealed class SiteBrowser : IDisposable
             } finally { c.writeText = orig; }
           }
           for (const t of copied) { const h = t.match(re); if (h) return h[1]; }
+          // Current site: the links are step buttons that call window.open(playUrl). Catch that call (nothing opens)
+          // and press the Play Store / opt-in steps; never the "Join Google Group" one.
+          const opened = [], oo = window.open;
+          window.open = u => { opened.push(String(u)); return null; };
+          const stop = e => { const a = e.target.closest && e.target.closest('a[href]'); if (a) e.preventDefault(); };
+          document.addEventListener('click', stop, true);
+          try {
+            for (const label of [/^Install from Play Store$/i, /^Opt in on the web$/i])
+              for (const b of main.querySelectorAll('button'))
+                if (label.test((b.innerText || '').trim())) b.click();
+          } finally { window.open = oo; document.removeEventListener('click', stop, true); }
+          for (const u of opened) { const h = u.match(re); if (h) return h[1]; }
           return null;
+        })()
+        """;
+
+    // Collects the links the site provides by pressing only "Copy link" buttons with the clipboard write intercepted,
+    // then sorts them: Google Group, Play opt-in (apps/testing) and Play Store page.
+    const string LinksJs = """
+        (() => {
+          const main = document.querySelector('main') || document.body;
+          const found = [], c = navigator.clipboard;
+          for (const a of main.querySelectorAll('a[href]')) found.push(a.href);
+          if (c) {
+            const orig = c.writeText;
+            c.writeText = t => { found.push(String(t)); return Promise.resolve(); };
+            try {
+              for (const b of main.querySelectorAll('button'))
+                if (/^Copy link$/i.test((b.innerText || '').trim())) b.click();
+            } finally { c.writeText = orig; }
+          }
+          const pick = re => found.find(u => re.test(u)) || null;
+          return {
+            group: pick(/^https:\/\/groups\.google\.com\//),
+            optIn: pick(/^https:\/\/play\.google\.com\/apps\/testing\//),
+            play: pick(/^https:\/\/play\.google\.com\/store\/apps\/details\?id=/)
+          };
         })()
         """;
 
@@ -936,67 +946,82 @@ public sealed class SiteBrowser : IDisposable
         })()
         """;
 
-    const string StartDailyJs = """
+    // Daily check-in requests. Results are parked on window.__ttDc and polled.
+    // An upload only puts the check-in into REVIEW; this is the page's submit button. Weak results are left for you.
+    const string SubmitReviewJs = """
+            const submitReview = async (url, c) => {
+              const conf = c.confidence ? c.confidence + ' confidence' : '';
+              const details = (c.result && c.result.summary) || '';
+              if (!/^(high|medium)$/i.test(c.confidence || ''))
+                return done(false, 'Uploaded but not submitted (' + (conf || 'no confidence') + ') — open the check-in page to submit or delete it.', { confidence: conf, details });
+              const p = await fetch(`${url}/${c.id}/submit`, { method: 'POST' });
+              const s = await p.json().catch(() => ({}));
+              if (!p.ok) return done(false, s.error || `Couldn't submit the check-in (HTTP ${p.status}).`, { confidence: conf, details });
+              return done(true, 'submitted', { stage: 'done', confidence: conf, details });
+            };
+        """;
+
+    const string DailyStartJs = """
         (() => {
-          const m = document.querySelector('main');
-          if (!m) return 'no-button';
-          if (m.querySelector('input[type="file"]')) return 'ready'; // timer already running
-          const bs = [...m.querySelectorAll('button')];
-          const again = bs.find(b => /^Try another screenshot$/i.test((b.innerText || '').trim()));
-          if (again) { again.click(); return 'retry'; } // an earlier unconfirmed upload is still showing
-          const b = bs.find(b => /Start screenshot check-in|All good/i.test(b.innerText || ''));
-          if (!b) return 'no-button';
-          b.click();
-          return 'clicked';
+          window.__ttDc = null;
+          const id = __ID__;
+          const done = (ok, message, extra) => { window.__ttDc = Object.assign({ ok, message, stage: '', confidence: '', details: '', canConfirm: false }, extra || {}); };
+          (async () => {
+            const url = `/api/sessions/${id}/check-in`;
+            const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+            const r = await fetch(`${url}?timeZone=${encodeURIComponent(timeZone)}`);
+            const state = await r.json().catch(() => ({}));
+            if (!r.ok) return done(false, state.error || `Couldn't read the check-in status (HTTP ${r.status}).`);
+            if (state.todayDone) return done(true, 'Already checked in on the site today.', { stage: 'done' });
+
+            __SUBMIT__
+            const waiting = state.checkIn;
+            if (waiting && waiting.status === 'REVIEW' && waiting.uploadedAt) return submitReview(url, waiting);
+
+            // Reuse a timer that is still running and has no upload yet.
+            let c = state.checkIn;
+            if (!c || c.status !== 'OPEN' || c.uploadedAt || !(Date.parse(c.expiresAt) > Date.now() + 30000)) {
+              const p = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ timeZone }) });
+              const s = await p.json().catch(() => ({}));
+              if (!p.ok) return done(false, s.error || `Couldn't start the check-in (HTTP ${p.status}).`);
+              if (s.alreadyDone) return done(true, s.message || 'Already checked in today.', { stage: 'done' });
+              c = s.checkIn;
+            }
+            if (!c || !c.id) return done(false, 'The site didn\'t start a check-in (it may have changed).');
+            done(true, 'started', { details: c.id });
+          })().catch(e => done(false, String(e)));
+          return 'started';
         })()
         """;
 
-    // Upload on the daily check-in page. Only reads YOUR part of the page (the partner's check-in
-    // result further down also says "High confidence"). Result parked on window.__ttDc.
     const string DailyUploadJs = """
         (() => {
           window.__ttDc = null;
           const D = __DATA__;
           const done = (ok, message, extra) => { window.__ttDc = Object.assign({ ok, message, stage: '', confidence: '', details: '', canConfirm: false }, extra || {}); };
           (async () => {
-            const wait = ms => new Promise(r => setTimeout(r, ms));
-            const m = document.querySelector('main');
-            const btn = re => [...m.querySelectorAll('button')].find(b => re.test((b.innerText || '').trim()));
-            const until = async (fn, ms) => { for (let t = 0; t < ms; t += 300) { const v = fn(); if (v) return v; await wait(300); } return null; };
-            const mine = () => {
-              const t = m.innerText || '';
-              const i = t.search(/\n\s*FROM [^\n]+\n\s*Their check-in/i);
-              return i > 0 ? t.slice(0, i) : t;
-            };
-            const confRe = /\b(High|Medium|Low|Very low)\s+confidence\b/i;
-
-            const fi = m.querySelector('input[type="file"]');
-            if (!fi) return done(false, 'Upload field not found — the check-in timer may not have started.');
+            const url = `/api/sessions/${D.sessionId}/check-in`;
+            __SUBMIT__
             const bin = atob(D.b64); const u = new Uint8Array(bin.length);
             for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
-            const dt = new DataTransfer();
-            dt.items.add(new File([u], D.name, { type: D.type, lastModified: D.lastModified }));
-            fi.files = dt.files;
-            fi.dispatchEvent(new Event('input', { bubbles: true }));
-            fi.dispatchEvent(new Event('change', { bubbles: true }));
+            const form = new FormData();
+            form.set('file', new File([u], D.name, { type: D.type, lastModified: D.lastModified }));
+            form.set('fileLastModified', String(D.lastModified));
+            form.set('clientNow', String(Date.now()));
+            const p = await fetch(`${url}/${D.checkinId}/upload`, { method: 'POST', body: form });
+            const up = await p.json().catch(() => ({}));
+            if (!p.ok) return done(false, up.error || `Upload failed (HTTP ${p.status}).`);
 
-            // Some versions of the page need "Check screenshot" pressed; others check straight away.
-            const chk = await until(() => { const b = btn(/^Check screenshot$/i); return b && !b.disabled ? b : null; }, 5000);
-            if (chk) chk.click();
-
-            const outcome = await until(() =>
-              btn(/^Confirm check-in$/i) || btn(/^Try another screenshot$/i) ||
-              (confRe.test(mine()) ? 'result' : null) ||
-              (/checked in|done today/i.test(mine()) ? 'saved' : null), 75000);
-            await wait(800);
-            const t = mine();
-            const conf = (t.match(confRe) || [''])[0];
-            const s = t.search(/RESULT|Check the result/i);
-            const details = (s >= 0 ? t.slice(s, s + 1500) : t.slice(-1500)).trim();
-            if (!outcome) return done(false, 'No result from the screenshot check (timed out).', { confidence: conf, details });
-            if (btn(/^Confirm check-in$/i)) return done(true, 'checked', { confidence: conf, details, canConfirm: true });
-            if (btn(/^Try another screenshot$/i)) return done(false, 'The site rejected this screenshot.', { confidence: conf, details });
-            done(true, 'saved', { stage: 'saved', confidence: conf, details });
+            const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+            const r = await fetch(`${url}?timeZone=${encodeURIComponent(timeZone)}`);
+            const state = await r.json().catch(() => ({}));
+            const c = state.checkIn || up.checkIn || {};
+            const conf = c.confidence ? c.confidence + ' confidence' : '';
+            const details = (c.result && c.result.summary) || '';
+            if (c.status === 'REVIEW' && c.uploadedAt) return submitReview(url, c);
+            const saved = state.todayDone || (!!c.uploadedAt && c.status === 'SUBMITTED');
+            if (saved) return done(true, 'saved', { stage: 'done', confidence: conf, details });
+            done(false, details || 'The screenshot was uploaded but the site didn\'t accept it — open the check-in page to look.', { confidence: conf, details });
           })().catch(e => done(false, String(e)));
           return 'started';
         })()

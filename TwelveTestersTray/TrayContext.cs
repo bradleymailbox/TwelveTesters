@@ -54,7 +54,7 @@ public class TrayContext : ApplicationContext
         checkCommand = new AsyncRelayCommand(CheckNowCoreAsync);
         phoneCommand = new AsyncRelayCommand(RefreshPhoneCoreAsync);
         checkCommand.PropertyChanged += (_, _) => Refresh();
-        adb = new AdbService(settings.AdbPath);
+        adb = new AdbService(settings.AdbPath) { PreferredSerial = settings.DeviceSerial };
         _ = adb.RefreshPathAsync();
         capture = new CaptureManager(adb, () => settings.CaptureIntervalSeconds);
         CaptureManager.CleanupOld(7);
